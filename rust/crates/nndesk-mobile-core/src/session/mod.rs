@@ -14,7 +14,6 @@ pub mod telemetry;
 pub mod viewport_fit;
 
 use std::{
-    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32},
@@ -76,9 +75,7 @@ pub struct MobileRemoteSession {
     pub(crate) host_audio_mute_send_mutex: tokio::sync::Mutex<()>,
     pub(crate) mirror: Mutex<SessionUiMirrorState>,
     pub(crate) input_tx: mpsc::UnboundedSender<NonBlockingInputCmd>,
-    pub(crate) latest_rtt_ms: AtomicU32,
-    pub(crate) latest_jitter_ms: AtomicU32,
-    pub(crate) rtt_history_ms: Mutex<VecDeque<u32>>,
+    pub(crate) telemetry_rtt: Mutex<telemetry::SharedTelemetryRttState>,
     pub(crate) latest_encode_us: AtomicU32,
     pub(crate) latest_decode_us: AtomicU32,
     pub(crate) latest_fps_x10: AtomicU32,

@@ -436,12 +436,10 @@ impl MobileRemoteSession {
             .runtime
             .collect_diagnostic_endpoints(relay_hint.as_deref());
         let rtt_history: Vec<u32> = self
-            .rtt_history_ms
+            .telemetry_rtt
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .copied()
-            .collect();
+            .history_vec(snap.generation, transport.active_path_identity());
         let ext = self
             .orchestrator
             .remote_capabilities_ext()
