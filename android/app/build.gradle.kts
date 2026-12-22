@@ -13,8 +13,8 @@ android {
         applicationId = "com.nndesk.mobile"
         minSdk = 28
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.1.19"
+        versionCode = 21
+        versionName = "0.1.20"
     }
 
     splits {
