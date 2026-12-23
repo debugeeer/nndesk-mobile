@@ -33,6 +33,8 @@ import com.nndesk.mobile.service.PlaybackSink
 import com.nndesk.mobile.service.SessionAudioPump
 import com.nndesk.mobile.ui.session.PostCompositionFramePump
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -403,6 +405,201 @@ class RustSessionTerminalReconnectTest {
         pump.stop()
     }
 
+    /** 验证初始回调与首份快照去重、同句柄快速重连保留已读历史、终态失败后关闭横幅不抹除错误且新建连重置去重。 */
+    @Test
+    fun `deduplicates initial adjustment reason preserves across reconnect and resets on fresh connect`() {
+        val sessions = CopyOnWriteArrayList<FakeCoreSession>()
+        val listeners = CopyOnWriteArrayList<MobileSessionListener>()
+        val adapter = RustSessionControllerAdapter(
+            runtime = null,
+            connectRequest = sampleConnectRequest(),
+            initialDisplayName = "Work-PC",
+            initialDeviceId = "dev-banner",
+            defaultLandscape = true,
+            clipboardBridge = null,
+            onForegroundStateChanged = { _, _, _ -> },
+            onSessionClosed = {},
+            connectSessionFn = { _, listener ->
+                listeners += listener
+                val index = sessions.size
+                val snap = sampleSnapshot(
+                    MobileSessionPhase.STREAMING,
+                    adjustmentReasons = listOf("已切换为中继路径"),
+                )
+                val session = FakeCoreSession(handle = 400L + index + 1).apply {
+                    snapshotProvider = { snap }
+                    reconnectSnapshotProvider = { snap }
+                }
+                sessions += session
+                if (index == 0) {
+                    // 模拟建连返回前底层已回调同一份初始快照
+                    listener.onSessionSnapshotChanged(snap)
+                }
+                session
+            },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
+            detachVideoSurfaceFn = { _, _ -> },
+            audioPump = SessionAudioPump({ _, _, _ -> 0 }, { _, _, _ -> false }, hardware = NoOpHardware),
+        )
+        try {
+            waitUntil { adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            assertEquals("已切换为中继路径", adapter.state.value.bannerMessage)
+            assertEquals(setOf("已切换为中继路径"), adapter.state.value.seenAdjustmentReasons)
+
+            adapter.dismissBanner()
+            assertNull(adapter.state.value.bannerMessage)
+
+            // 同句柄快速重连必须保留去重历史，不重复提示同一原因
+            adapter.reconnect()
+            waitUntil { sessions[0].reconnectCalls.get() == 1 }
+            assertNull(adapter.state.value.bannerMessage)
+            assertEquals(setOf("已切换为中继路径"), adapter.state.value.seenAdjustmentReasons)
+
+            // 异步控制失败回读快照携带新调整原因时，错误优先占用且原因不丢失，关闭后立即展示
+            sessions[0].snapshotProvider = {
+                sampleSnapshot(MobileSessionPhase.STREAMING, adjustmentReasons = listOf("已降级为软解"))
+            }
+            sessions[0].failWindowFit = true
+            adapter.setMobileWindowFit(true, 412, 915, 275, false)
+            waitUntil { adapter.state.value.bannerMessage == "窗口适配发送失败" }
+            assertEquals(listOf("已降级为软解"), adapter.state.value.pendingAdjustmentReasons)
+            adapter.dismissBanner()
+            assertEquals("已降级为软解", adapter.state.value.bannerMessage)
+            assertEquals(setOf("已切换为中继路径", "已降级为软解"), adapter.state.value.seenAdjustmentReasons)
+
+            // 模拟 STREAMING 前收到 onSessionError 占用横幅，随后进入 STREAMING 携带新调整原因：保留错误并暂存原因，关闭后弹出
+            adapter.dismissBanner()
+            assertNull(adapter.state.value.bannerMessage)
+            listeners[0].onSessionSnapshotChanged(sampleSnapshot(MobileSessionPhase.CONNECTING))
+            waitUntil { adapter.state.value.phase == SessionLifecyclePhase.CONNECTING_TRANSPORT }
+            listeners[0].onSessionError("握手抖动警告")
+            assertEquals("握手抖动警告", adapter.state.value.bannerMessage)
+            listeners[0].onSessionSnapshotChanged(
+                sampleSnapshot(MobileSessionPhase.STREAMING, adjustmentReasons = listOf("已启用弱网缓冲")),
+            )
+            waitUntil { adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            assertEquals("握手抖动警告", adapter.state.value.bannerMessage)
+            assertEquals(listOf("已启用弱网缓冲"), adapter.state.value.pendingAdjustmentReasons)
+            adapter.dismissBanner()
+            assertEquals("已启用弱网缓冲", adapter.state.value.bannerMessage)
+            assertTrue(adapter.state.value.pendingAdjustmentReasons.isEmpty())
+
+            // FAILED 终态后 dismissBanner() 不得抹除失败卡片 errorMessage
+            listeners[0].onSessionSnapshotChanged(
+                sampleSnapshot(MobileSessionPhase.FAILED, lastError = "远端已拒绝连接"),
+            )
+            waitUntil { adapter.state.value.phase == SessionLifecyclePhase.FAILED }
+            assertEquals("远端已拒绝连接", adapter.state.value.errorMessage)
+            adapter.dismissBanner()
+            assertNull(adapter.state.value.bannerMessage)
+            assertEquals("远端已拒绝连接", adapter.state.value.errorMessage)
+
+            // 全新建连清空去重历史，同一调整原因允许重新提示，且旧 errorMessage 已清除
+            adapter.reconnect()
+            waitUntil { sessions.size == 2 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            assertEquals("已切换为中继路径", adapter.state.value.bannerMessage)
+            assertNull(adapter.state.value.errorMessage)
+        } finally {
+            adapter.disconnect()
+        }
+    }
+
+    /** 验证旧代次迟到快照及三个异步失败回读入口在 `snapshot()` 阻塞跨代返回后都不会污染新代次。 */
+    @Test
+    fun `stale generation snapshot and async failure readbacks do not pollute new generation`() {
+        val scenarios = listOf("controlQueue", "retryVideoCompatibility", "launchHostMute")
+        for (scenario in scenarios) {
+            val sessions = CopyOnWriteArrayList<FakeCoreSession>()
+            val listeners = CopyOnWriteArrayList<MobileSessionListener>()
+            val snapshotEntered = CountDownLatch(1)
+            val snapshotRelease = CountDownLatch(1)
+            val snapshotFinished = CountDownLatch(1)
+
+            val adapter = RustSessionControllerAdapter(
+                runtime = null,
+                connectRequest = sampleConnectRequest(),
+                initialDisplayName = "Work-PC",
+                initialDeviceId = "dev-stale-$scenario",
+                defaultLandscape = true,
+                clipboardBridge = null,
+                onForegroundStateChanged = { _, _, _ -> },
+                onSessionClosed = {},
+                connectSessionFn = { _, listener ->
+                    listeners += listener
+                    val index = sessions.size
+                    val session = FakeCoreSession(handle = 500L + index + 1).also { sessions += it }
+                    session
+                },
+                attachVideoSurfaceFn = { _, _, _, _ -> 1L },
+                detachVideoSurfaceFn = { _, _ -> },
+                audioPump = SessionAudioPump({ _, _, _ -> 0 }, { _, _, _ -> false }, hardware = NoOpHardware),
+            )
+            try {
+                waitUntil { adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+                val firstSession = sessions[0]
+                val firstListener = listeners[0]
+                firstSession.snapshotProvider = {
+                    snapshotEntered.countDown()
+                    snapshotRelease.await(2, TimeUnit.SECONDS)
+                    snapshotFinished.countDown()
+                    sampleSnapshot(
+                        MobileSessionPhase.FAILED,
+                        adjustmentReasons = listOf("旧代次调整原因-$scenario"),
+                        lastError = "旧代次失败-$scenario",
+                    )
+                }
+                when (scenario) {
+                    "controlQueue" -> {
+                        firstSession.failWindowFit = true
+                        adapter.setMobileWindowFit(true, 412, 915, 275, false)
+                    }
+                    "retryVideoCompatibility" -> {
+                        firstSession.failRetryVideo = true
+                        adapter.retryVideoCompatibility()
+                    }
+                    "launchHostMute" -> {
+                        firstSession.failHostMute = true
+                        adapter.setHostMuted(true)
+                    }
+                }
+                assertTrue("等待 $scenario 进入 snapshot() 超时", snapshotEntered.await(2, TimeUnit.SECONDS))
+
+                // 换代进入新会话（gen 2）
+                firstSession.failReconnect = true
+                adapter.reconnect()
+                waitUntil { sessions.size == 2 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+
+                // 旧代次迟到回调与阻塞中的失败快照回读先后返回，均不得污染 gen 2
+                firstListener.onSessionSnapshotChanged(
+                    sampleSnapshot(
+                        MobileSessionPhase.STREAMING,
+                        adjustmentReasons = listOf("旧代次迟到回调-$scenario"),
+                    ),
+                )
+                snapshotRelease.countDown()
+                assertTrue("等待 $scenario 释放 snapshot() 超时", snapshotFinished.await(2, TimeUnit.SECONDS))
+                when (scenario) {
+                    "controlQueue" -> {
+                        adapter.requestIdr()
+                        waitUntil { sessions[1].idrCalls.get() == 1 }
+                    }
+                    "retryVideoCompatibility" -> waitUntil { !adapter.state.value.isRetryingVideoRecovery }
+                    "launchHostMute" -> Thread.sleep(80L)
+                }
+
+                val cur = adapter.state.value
+                assertEquals(scenario, SessionLifecyclePhase.STREAMING, cur.phase)
+                assertNull(scenario, cur.bannerMessage)
+                assertNull(scenario, cur.errorMessage)
+                assertTrue(scenario, cur.seenAdjustmentReasons.isEmpty())
+                assertTrue(scenario, cur.pendingAdjustmentReasons.isEmpty())
+            } finally {
+                snapshotRelease.countDown()
+                adapter.disconnect()
+            }
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
@@ -430,6 +627,8 @@ class RustSessionTerminalReconnectTest {
         phase: MobileSessionPhase,
         supportsWindowFit: Boolean = true,
         grantedFullControl: Boolean = true,
+        adjustmentReasons: List<String> = emptyList(),
+        lastError: String? = null,
     ) = MobileSessionSnapshot(
         sessionId = "sid-1",
         phase = phase,
@@ -478,8 +677,8 @@ class RustSessionTerminalReconnectTest {
             codecName = "HEVC",
             hwAccelerated = true,
         ),
-        adjustmentReasons = emptyList(),
-        lastError = null,
+        adjustmentReasons = adjustmentReasons,
+        lastError = lastError,
         authKind = MobileAuthKind.TRUSTED_PEER,
     )
 
@@ -501,20 +700,26 @@ class RustSessionTerminalReconnectTest {
         val restoreAllCalls = AtomicInteger(0)
         val diagnoseCalls = AtomicInteger(0)
         val retryCalls = AtomicInteger(0)
+        val idrCalls = AtomicInteger(0)
         @Volatile var retryDelayMs = 0L
         val disconnectReasons = CopyOnWriteArrayList<String>()
         @Volatile var failReconnect = false
         @Volatile var failWindowFit = false
         @Volatile var failMic = false
+        @Volatile var failRetryVideo = false
+        @Volatile var failHostMute = false
+        @Volatile var snapshotProvider: (() -> MobileSessionSnapshot)? = null
+        @Volatile var reconnectSnapshotProvider: (() -> MobileSessionSnapshot)? = null
 
         override fun nativeHandle(): Long = handle
         override fun sessionMediaHandle(): ULong = handle.toULong()
         override fun snapshot(): MobileSessionSnapshot =
-            sampleSnapshot(MobileSessionPhase.STREAMING).copy(authKind = authKind)
+            snapshotProvider?.invoke() ?: sampleSnapshot(MobileSessionPhase.STREAMING).copy(authKind = authKind)
         override suspend fun reconnect(): MobileSessionSnapshot {
             reconnectCalls.incrementAndGet()
             if (failReconnect) throw IllegalStateException("cancelled")
-            return sampleSnapshot(MobileSessionPhase.STREAMING).copy(authKind = authKind)
+            return reconnectSnapshotProvider?.invoke()
+                ?: sampleSnapshot(MobileSessionPhase.STREAMING).copy(authKind = authKind)
         }
         override suspend fun disconnect(reason: String) { disconnectReasons += reason }
         override fun close() { closedCount.incrementAndGet() }
@@ -577,10 +782,13 @@ class RustSessionTerminalReconnectTest {
         override suspend fun listRemoteApps(): List<MobileRemoteAppItem> = emptyList()
         override fun releaseAllModifiers() = Unit
         override suspend fun removeVirtualDisplay(displayId: Int) = Unit
-        override suspend fun requestIdr() = Unit
+        override suspend fun requestIdr() {
+            idrCalls.incrementAndGet()
+        }
         override suspend fun retryVideoCompatibility() {
             retryCalls.incrementAndGet()
             if (retryDelayMs > 0L) kotlinx.coroutines.delay(retryDelayMs)
+            if (failRetryVideo) throw IllegalStateException("兼容模式重试失败")
         }
         override suspend fun sendClipboardText(text: String) = Unit
         override fun sendHidKey(hidUsage: Int, pressed: Boolean, modifiersMask: Int) = Unit
@@ -597,7 +805,9 @@ class RustSessionTerminalReconnectTest {
         override fun setControlInteractionMode(mode: MobileInteractionMode) = Unit
         override suspend fun setDisplayDpiScale(displayId: Int, scalePercent: Int) = Unit
         override suspend fun setForceRelay(enabled: Boolean) = Unit
-        override suspend fun setHostAudioMuted(muted: Boolean) = Unit
+        override suspend fun setHostAudioMuted(muted: Boolean) {
+            if (failHostMute) throw IllegalStateException("远端静音失败")
+        }
         override suspend fun setLocalAudioMuted(muted: Boolean) = Unit
         override suspend fun setMicPassthrough(enabled: Boolean) {
             if (failMic) throw IllegalStateException("麦克风开启失败")

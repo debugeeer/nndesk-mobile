@@ -122,8 +122,12 @@ internal class RustSessionControllerAdapter(
                 runCatching { block(session) }.onFailure { err ->
                     if (closed.get() || gen != connectGeneration.get()) return@onFailure
                     val fresh = runCatching { session.snapshot() }.getOrNull()
+                    // 快照回读可能跨越换代或关闭边界，返回后必须再次校验代次再写状态。
+                    if (closed.get() || gen != connectGeneration.get()) return@onFailure
                     val msg = readableError(err)
-                    _state.update { cur -> (fresh?.mergeIntoUiState(cur) ?: cur).copy(bannerMessage = msg) }
+                    _state.update { cur ->
+                        fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
+                    }
                     val handle = runCatching { session.nativeHandle() }.getOrDefault(0L)
                     if (handle != 0L) syncAudioAndForegroundService(handle)
                 }
@@ -146,10 +150,10 @@ internal class RustSessionControllerAdapter(
     }
 
     /**
-     * 换代并以给定参数全新建连。
+     * 换代并以给定参数全新建连，同时清空上一代次的横幅提示与协商原因去重历史。
      *
      * 设计原因：旧句柄（含已 `cancelled` 的 FAILED 句柄）先经 [retireSession] 回收，新代次的监听器只认自己的
-     * generation，彻底杜绝旧会话迟到的快照把新会话状态打回 FAILED 或重复挂载 Surface。
+     * generation，彻底杜绝旧会话迟到的快照把新会话状态打回 FAILED 或污染新代次的调整原因去重集合。
      */
     private fun startConnection(request: MobileConnectRequest) {
         if (closed.get()) return
@@ -160,7 +164,14 @@ internal class RustSessionControllerAdapter(
         resetCursorForNewGeneration()
         detachCurrentSession()?.let { retireSession(it, "superseded_by_new_connect") }
         _state.update {
-            it.copy(phase = SessionLifecyclePhase.CONNECTING_TRANSPORT, errorMessage = null, reconnectAttempt = 0)
+            it.copy(
+                phase = SessionLifecyclePhase.CONNECTING_TRANSPORT,
+                bannerMessage = null,
+                errorMessage = null,
+                reconnectAttempt = 0,
+                seenAdjustmentReasons = emptySet(),
+                pendingAdjustmentReasons = emptyList(),
+            )
         }
         connectJob = scope.launch {
             runCatching {
@@ -344,6 +355,7 @@ internal class RustSessionControllerAdapter(
     }
 
     override fun requestIdr() = launchControl { it.requestIdr() }
+    /** 发起单飞视频兼容模式重试；失败回读快照后复检代次，并通过 `priorityBanner` 避免吞掉新到的调整原因。 */
     override fun retryVideoCompatibility() {
         if (closed.get() || !videoRecoveryRetryInFlight.compareAndSet(false, true)) return
         val gen = connectGeneration.get()
@@ -355,8 +367,10 @@ internal class RustSessionControllerAdapter(
                 runCatching { session.retryVideoCompatibility() }.onFailure { err ->
                     if (closed.get() || gen != connectGeneration.get()) return@onFailure
                     val fresh = runCatching { session.snapshot() }.getOrNull()
+                    if (closed.get() || gen != connectGeneration.get()) return@onFailure
+                    val msg = readableError(err)
                     _state.update { cur ->
-                        (fresh?.mergeIntoUiState(cur) ?: cur).copy(bannerMessage = readableError(err))
+                        fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
                     }
                 }
             } finally {
@@ -418,8 +432,9 @@ internal class RustSessionControllerAdapter(
         _state.update { it.copy(bannerMessage = "已复制$label") }
     }
 
+    /** 仅关闭当前顶部提示横幅并按需弹出暂存的调整原因，保留失败终态的 `errorMessage`。 */
     override fun dismissBanner() {
-        _state.update { it.copy(bannerMessage = null, errorMessage = null) }
+        _state.update { RustCoreMappers.dismissBannerState(it) }
     }
 
     /** 将内核确认的获胜模式写回重连请求；仅在变化时通知缓存，避免重复副作用。 */
@@ -477,6 +492,7 @@ internal class RustSessionControllerAdapter(
         }
     }
 
+    /** 关闭会话并清空暂存的调整原因，确保退出后不会再弹出延迟横幅。 */
     override fun disconnect() {
         if (!closed.compareAndSet(false, true)) return
         connectGeneration.incrementAndGet()
@@ -486,7 +502,7 @@ internal class RustSessionControllerAdapter(
         audioPump.shutdown()
         detachSurface()
         val session = detachCurrentSession()
-        _state.update { it.copy(phase = SessionLifecyclePhase.CLOSED) }
+        _state.update { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) }
         onForegroundStateChanged(false, null, false)
         onSessionClosed(this)
 
@@ -563,7 +579,7 @@ internal class RustSessionControllerAdapter(
         }
     }
 
-    /** 被控端静音不进入单线程 controlQueue：快速点击必须立即进入 Rust 单飞 tracker 合并。 */
+    /** 被控端静音不进入单线程 controlQueue：快速点击必须立即进入 Rust 单飞 tracker 合并，失败回读后复检代次。 */
     private fun launchHostMute(muted: Boolean) {
         if (!_state.value.canMutateRemote) return
         val gen = connectGeneration.get()
@@ -573,8 +589,11 @@ internal class RustSessionControllerAdapter(
             runCatching { session.setHostAudioMuted(muted) }.onFailure { err ->
                 if (closed.get() || gen != connectGeneration.get()) return@onFailure
                 val fresh = runCatching { session.snapshot() }.getOrNull()
+                if (closed.get() || gen != connectGeneration.get()) return@onFailure
                 val msg = readableError(err)
-                _state.update { cur -> (fresh?.mergeIntoUiState(cur) ?: cur).copy(bannerMessage = msg) }
+                _state.update { cur ->
+                    fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
+                }
                 val handle = runCatching { session.nativeHandle() }.getOrDefault(0L)
                 if (handle != 0L) syncAudioAndForegroundService(handle)
             }

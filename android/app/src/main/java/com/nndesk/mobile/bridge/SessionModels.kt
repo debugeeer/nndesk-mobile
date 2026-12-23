@@ -245,6 +245,10 @@ data class RemoteSessionUiState(
     val capabilities: HostCapabilityUi = HostCapabilityUi(),
     val bannerMessage: String? = null,
     val errorMessage: String? = null,
+    /** 当前连接代次内已展示的协商调整原因；置于不可变状态中以防 CAS 重试提前标已读。 */
+    val seenAdjustmentReasons: Set<String> = emptySet(),
+    /** 已收到但暂未展示的协商调整原因（非 `STREAMING` 或横幅被高优先级提示占用时暂存）。 */
+    val pendingAdjustmentReasons: List<String> = emptyList(),
     /** 被控端键鼠注入遭遇 Windows UIPI / 高权限窗口拦截（需提权服务接管）。 */
     val inputElevationRequired: Boolean = false,
     /** 已发起 `requestInputElevation()`，正在等待被控端服务接管（30s 超时保护）。 */

@@ -243,26 +243,43 @@ internal object RustCoreMappers {
             customRelayUrls = customRelayUrl.trim().takeIf { it.isNotEmpty() }?.let(::listOf).orEmpty(),
         )
 
+    /**
+     * 将内核会话快照合并进响应式 UI 状态。
+     *
+     * 设计原因：
+     * - 通过不可变状态维护当前连接代次的协商调整原因已读集合与暂存队列，避免 `MutableStateFlow.update`
+     *   CAS 重试下可变集合提前标已读却未真正展示；
+     * - 允许异步操作失败路径显式传入 `priorityBanner`，确保高优先级错误占用横幅时不会吞掉同帧新到的调整原因；
+     * - `errorMessage` 仅在 `FAILED` 终态保留，非失败阶段一律归空，防止旧错误在恢复后残留。
+     */
     fun MobileSessionSnapshot.mergeIntoUiState(
         prev: RemoteSessionUiState,
+        priorityBanner: String? = null,
     ): RemoteSessionUiState {
         val uiDisplays = displays.map { it.toUiDisplay() }.ifEmpty { prev.displays }
+        val mappedPhase = when (phase) {
+            MobileSessionPhase.IDLE -> SessionLifecyclePhase.IDLE
+            MobileSessionPhase.CONNECTING -> SessionLifecyclePhase.CONNECTING_TRANSPORT
+            MobileSessionPhase.AUTHENTICATING -> SessionLifecyclePhase.AUTHENTICATING
+            MobileSessionPhase.NEGOTIATING -> SessionLifecyclePhase.NEGOTIATING_STREAM
+            MobileSessionPhase.STREAMING -> SessionLifecyclePhase.STREAMING
+            MobileSessionPhase.RECONNECTING -> SessionLifecyclePhase.RECONNECTING
+            MobileSessionPhase.DISCONNECTING -> SessionLifecyclePhase.DISCONNECTING
+            MobileSessionPhase.CLOSED -> SessionLifecyclePhase.CLOSED
+            MobileSessionPhase.FAILED -> SessionLifecyclePhase.FAILED
+        }
+        val bannerResolution = mergeAdjustmentReasons(
+            adjustmentReasons = adjustmentReasons,
+            mappedPhase = mappedPhase,
+            prev = prev,
+            priorityBanner = priorityBanner,
+        )
         return prev.copy(
             sessionId = sessionId,
             endpointId = targetEndpoint,
             peerName = remoteHostName.ifBlank { prev.peerName },
             peerOs = remoteOs.toUiOs(),
-            phase = when (phase) {
-                MobileSessionPhase.IDLE -> SessionLifecyclePhase.IDLE
-                MobileSessionPhase.CONNECTING -> SessionLifecyclePhase.CONNECTING_TRANSPORT
-                MobileSessionPhase.AUTHENTICATING -> SessionLifecyclePhase.AUTHENTICATING
-                MobileSessionPhase.NEGOTIATING -> SessionLifecyclePhase.NEGOTIATING_STREAM
-                MobileSessionPhase.STREAMING -> SessionLifecyclePhase.STREAMING
-                MobileSessionPhase.RECONNECTING -> SessionLifecyclePhase.RECONNECTING
-                MobileSessionPhase.DISCONNECTING -> SessionLifecyclePhase.DISCONNECTING
-                MobileSessionPhase.CLOSED -> SessionLifecyclePhase.CLOSED
-                MobileSessionPhase.FAILED -> SessionLifecyclePhase.FAILED
-            },
+            phase = mappedPhase,
             reconnectAttempt = reconnectAttempt,
             grantedFullControl = grantedFullControl,
             interactionMode = if (!grantedFullControl) SessionInteractionMode.VIEW_ONLY else interactionMode.toUiMode(),
@@ -319,8 +336,99 @@ internal object RustCoreMappers {
                 supportsMobileViewportFit = capabilities.supportsMobileViewportFit,
                 missingPermissions = capabilities.missingPermissions,
             ),
-            bannerMessage = adjustmentReasons.firstOrNull() ?: prev.bannerMessage,
-            errorMessage = lastError ?: prev.errorMessage,
+            bannerMessage = bannerResolution.bannerMessage,
+            seenAdjustmentReasons = bannerResolution.seenReasons,
+            pendingAdjustmentReasons = bannerResolution.pendingReasons,
+            errorMessage = when (phase) {
+                MobileSessionPhase.FAILED ->
+                    lastError?.takeIf { it.isNotBlank() }
+                        ?: prev.errorMessage?.takeIf { prev.phase == SessionLifecyclePhase.FAILED }
+                else -> null
+            },
+        )
+    }
+
+    /**
+     * 仅关闭顶部提示横幅，绝不清除连接失败终态的 `errorMessage`；
+     * 若当前处于 `STREAMING` 且仍有暂存的协商调整原因，则立即消费并展示下一批。
+     *
+     * 设计原因：解耦可关闭的临时横幅与失败卡片的真实错误原因，并确保因占用而延后的降级原因在关闭后及时呈现。
+     */
+    fun dismissBannerState(cur: RemoteSessionUiState): RemoteSessionUiState {
+        if (cur.phase == SessionLifecyclePhase.STREAMING && cur.pendingAdjustmentReasons.isNotEmpty()) {
+            val nextBatch = cur.pendingAdjustmentReasons
+            return cur.copy(
+                bannerMessage = nextBatch.joinToString("；"),
+                seenAdjustmentReasons = cur.seenAdjustmentReasons + nextBatch,
+                pendingAdjustmentReasons = emptyList(),
+            )
+        }
+        return cur.copy(bannerMessage = null)
+    }
+
+    private data class AdjustmentBannerResolution(
+        val bannerMessage: String?,
+        val seenReasons: Set<String>,
+        val pendingReasons: List<String>,
+    )
+
+    /**
+     * 在单个连接代次内对协商调整原因去重、暂存与按时机消费。
+     *
+     * 约束与不变量：
+     * - 仅对去空白且未出现在 `seenAdjustmentReasons`/`pendingAdjustmentReasons` 中的原因按首次出现顺序入队；
+     * - 终态（`FAILED` / `CLOSED`）清空暂存队列且不弹出调整原因，保留既有横幅或高优先级提示；
+     * - 若当前存在非空 `priorityBanner` 或既有 `prev.bannerMessage`，保留占用文案，新原因仅暂存不标已读；
+     * - 仅在无横幅占用且已进入 `STREAMING` 时以 `"；"` 拼接消费暂存原因并记入 `seenAdjustmentReasons`。
+     */
+    private fun mergeAdjustmentReasons(
+        adjustmentReasons: List<String>,
+        mappedPhase: SessionLifecyclePhase,
+        prev: RemoteSessionUiState,
+        priorityBanner: String?,
+    ): AdjustmentBannerResolution {
+        if (mappedPhase == SessionLifecyclePhase.FAILED || mappedPhase == SessionLifecyclePhase.CLOSED) {
+            return AdjustmentBannerResolution(
+                bannerMessage = priorityBanner?.takeIf { it.isNotBlank() } ?: prev.bannerMessage,
+                seenReasons = prev.seenAdjustmentReasons,
+                pendingReasons = emptyList(),
+            )
+        }
+
+        val normalizedUnique = linkedSetOf<String>()
+        for (raw in adjustmentReasons) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) normalizedUnique.add(trimmed)
+        }
+        val existingPending = prev.pendingAdjustmentReasons
+        val existingPendingSet = existingPending.toSet()
+        val newReasons = normalizedUnique.filter {
+            it !in prev.seenAdjustmentReasons && it !in existingPendingSet
+        }
+        val pending = if (newReasons.isEmpty()) existingPending else existingPending + newReasons
+
+        val occupiedBanner = priorityBanner?.takeIf { it.isNotBlank() }
+            ?: prev.bannerMessage?.takeIf { it.isNotBlank() }
+        if (occupiedBanner != null) {
+            return AdjustmentBannerResolution(
+                bannerMessage = occupiedBanner,
+                seenReasons = prev.seenAdjustmentReasons,
+                pendingReasons = pending,
+            )
+        }
+
+        if (mappedPhase == SessionLifecyclePhase.STREAMING && pending.isNotEmpty()) {
+            return AdjustmentBannerResolution(
+                bannerMessage = pending.joinToString("；"),
+                seenReasons = prev.seenAdjustmentReasons + pending,
+                pendingReasons = emptyList(),
+            )
+        }
+
+        return AdjustmentBannerResolution(
+            bannerMessage = null,
+            seenReasons = prev.seenAdjustmentReasons,
+            pendingReasons = pending,
         )
     }
 
