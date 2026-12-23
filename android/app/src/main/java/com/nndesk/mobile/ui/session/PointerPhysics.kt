@@ -146,20 +146,44 @@ enum class TwoFingerIntent {
 }
 
 /**
+ * 双指自起始帧以来的单指位移与方向余弦证据，用于辅助区分平行同向滚屏与单指锚定斜向捏合。
+ */
+data class TwoFingerMotionEvidence(
+    val finger0TravelDp: Float,
+    val finger1TravelDp: Float,
+    val directionCos: Float,
+)
+
+/**
  * 双指手势意图仲裁器：区分「双指同向平滑滚轮」与「双指捏合缩放/平移画布」。
  *
  * 设计原因与取舍：
  * 1. **放大态自然分工**：在 [SessionControlMode.SnugScroll] 放大（`> 1.03x`）时，单指负责滚远端内容，
  *    双指一律归属 [TwoFingerIntent.CanvasZoomPan] 负责平移/缩放本地视口，彻底消除「想看旁边却滚跑网页」的割裂；
- * 2. **放宽单手拇指锚定斜向捏合判定**：单手捏合时一指几乎不动、另一指斜拉，质心移动约等于间距变化的一半；
- *    旧阈值（`pinch=16dp, scroll=9dp`）会导致质心先达标误锁为滚轮。现降至 `12dp / 9%` 并在
- *    `spanDelta >= centroidTravel * 0.55f && spanDelta >= 7dp` 时直接判为缩放，同时保持平行同向滑动稳定命中滚轮。
+ * 2. **同向证据优先与近指距物理门槛**：两指明显同向滑行时仅当质心达 `11dp` 锁为滚轮，防止微张/微收误触发缩放；
+ *    尚未达 `11dp` 时需同时满足清晰指距变化（`>= 12dp` 或 `>= 8dp && >= 9%`）且变化不小于质心位移才锁为缩放；
+ * 3. **单指锚定放宽**：达 `11dp` 后若呈一指锚定形态（长指 `>= 6dp`、短指 `< 长指 * 0.25`），
+ *    缩放主导门槛由 `0.80` 放宽至 `0.55`，兼顾单手斜向捏合与双手同向滚屏。
  */
 object TwoFingerGestureArbiter {
     const val SNUG_ZOOM_PAN_THRESHOLD: Float = 1.03f
+    private const val SCROLL_SLOP_DP: Float = 11f
+    private const val PINCH_SLOP_DP: Float = 12f
+    private const val RATIO_PINCH_MIN_DP: Float = 8f
+    private const val PINCH_RATIO: Float = 0.09f
+    private const val DIAGONAL_PINCH_MIN_DP: Float = 7f
+    private const val PARALLEL_MIN_TRAVEL_DP: Float = 3f
+    private const val PARALLEL_COS_THRESHOLD: Float = 0.90f
+    private const val PARALLEL_MIN_LENGTH_RATIO: Float = 0.25f
+    private const val ANCHORED_LONGER_MIN_DP: Float = 6f
+    private const val NORMAL_DOMINANCE: Float = 0.80f
+    private const val ANCHORED_DOMINANCE: Float = 0.55f
 
     /**
-     * 根据模式、当前缩放倍率、双指间距变化与质心移动判定双指手势意图。
+     * 根据模式、当前缩放倍率、双指间距变化、质心移动与可选单指方向证据判定双指手势意图。
+     *
+     * 约束：所有像素值统一转 `dp` 后比较，非有限数值或退化零指距（`<= 1px`）安全返回 [TwoFingerIntent.Undecided]，
+     * 杜绝 `NaN`/`Infinity` 污染状态机。
      */
     fun resolve(
         mode: SessionControlMode,
@@ -168,6 +192,7 @@ object TwoFingerGestureArbiter {
         centroidTravelPx: Float,
         density: Float,
         currentZoom: Float = 1f,
+        motionEvidence: TwoFingerMotionEvidence? = null,
     ): TwoFingerIntent {
         if (mode == SessionControlMode.ViewOnly) {
             return TwoFingerIntent.CanvasZoomPan
@@ -175,26 +200,58 @@ object TwoFingerGestureArbiter {
         if (mode == SessionControlMode.SnugScroll && currentZoom > SNUG_ZOOM_PAN_THRESHOLD) {
             return TwoFingerIntent.CanvasZoomPan
         }
+        if (!initialSpanPx.isFinite() || !currentSpanPx.isFinite() || !centroidTravelPx.isFinite() ||
+            initialSpanPx <= 1f || currentSpanPx < 0f || centroidTravelPx < 0f
+        ) {
+            return TwoFingerIntent.Undecided
+        }
         val safeDensity = if (density.isFinite() && density > 0f) density else 2.75f
-        val pinchSlopPx = 12f * safeDensity
-        val diagonalPinchMinSpanPx = 7f * safeDensity
-        val scrollSlopPx = 11f * safeDensity
-        val spanDelta = abs(currentSpanPx - initialSpanPx)
-        val spanRatioDelta = if (initialSpanPx > 1f) {
-            abs(currentSpanPx / initialSpanPx - 1f)
+        val spanDeltaDp = abs(currentSpanPx - initialSpanPx) / safeDensity
+        val travelDp = centroidTravelPx / safeDensity
+        val ratioDelta = abs(currentSpanPx / initialSpanPx - 1f)
+        if (!spanDeltaDp.isFinite() || !travelDp.isFinite() || !ratioDelta.isFinite()) {
+            return TwoFingerIntent.Undecided
+        }
+
+        val parallel: Boolean
+        val anchored: Boolean
+        if (motionEvidence != null &&
+            motionEvidence.finger0TravelDp.isFinite() &&
+            motionEvidence.finger1TravelDp.isFinite() &&
+            motionEvidence.directionCos.isFinite()
+        ) {
+            val l0 = motionEvidence.finger0TravelDp.coerceAtLeast(0f)
+            val l1 = motionEvidence.finger1TravelDp.coerceAtLeast(0f)
+            val shorter = min(l0, l1)
+            val longer = max(l0, l1)
+            parallel = shorter >= PARALLEL_MIN_TRAVEL_DP &&
+                shorter >= longer * PARALLEL_MIN_LENGTH_RATIO &&
+                motionEvidence.directionCos >= PARALLEL_COS_THRESHOLD
+            anchored = longer >= ANCHORED_LONGER_MIN_DP &&
+                shorter < longer * PARALLEL_MIN_LENGTH_RATIO
         } else {
-            0f
+            parallel = false
+            anchored = false
         }
-        if (spanDelta >= pinchSlopPx || spanRatioDelta >= 0.09f) {
-            return TwoFingerIntent.CanvasZoomPan
+
+        if (parallel) {
+            return if (travelDp >= SCROLL_SLOP_DP) TwoFingerIntent.WheelScroll else TwoFingerIntent.Undecided
         }
-        if (centroidTravelPx >= scrollSlopPx) {
-            if (spanDelta >= diagonalPinchMinSpanPx && spanDelta >= centroidTravelPx * 0.55f) {
-                return TwoFingerIntent.CanvasZoomPan
+        if (travelDp >= SCROLL_SLOP_DP) {
+            val dominance = if (anchored) ANCHORED_DOMINANCE else NORMAL_DOMINANCE
+            return if (spanDeltaDp >= DIAGONAL_PINCH_MIN_DP && spanDeltaDp >= travelDp * dominance) {
+                TwoFingerIntent.CanvasZoomPan
+            } else {
+                TwoFingerIntent.WheelScroll
             }
-            return TwoFingerIntent.WheelScroll
         }
-        return TwoFingerIntent.Undecided
+        val clearPinch = spanDeltaDp >= PINCH_SLOP_DP ||
+            (spanDeltaDp >= RATIO_PINCH_MIN_DP && ratioDelta >= PINCH_RATIO)
+        return if (clearPinch && spanDeltaDp >= travelDp) {
+            TwoFingerIntent.CanvasZoomPan
+        } else {
+            TwoFingerIntent.Undecided
+        }
     }
 }
 

@@ -178,6 +178,142 @@ class PointerPhysicsTest {
         assertEquals(0 to 120, wheel.consumePanDelta(0f, 34f * 2.75f, 2.75f))
     }
 
+    /** 验证双指仲裁矩阵覆盖近指距门槛、平行同向优先、单指锚定放宽及 `SnugScroll` 严格边界。 */
+    @Test
+    fun `two finger arbiter enforces dp matrix parallel priority anchored dominance and zoom boundary`() {
+        val d = 2.75f
+        // 近指距微变与短位移保持 Undecided；质心达 11dp 后落入 WheelScroll
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 40f * d, 44f * d, 6f * d, d),
+        )
+        assertEquals(
+            TwoFingerIntent.WheelScroll,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 40f * d, 44f * d, 11f * d, d),
+        )
+        assertEquals(
+            TwoFingerIntent.WheelScroll,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 50f * d, 55f * d, 12f * d, d),
+        )
+        assertEquals(
+            TwoFingerIntent.WheelScroll,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 100f * d, 112f * d, 36f * d, d),
+        )
+
+        // 明确同向证据优先：未满 11dp 保持 Undecided，满 11dp 即使指距变化 12dp 仍归属滚轮
+        val parallelEvidence = TwoFingerMotionEvidence(finger0TravelDp = 6f, finger1TravelDp = 18f, directionCos = 0.98f)
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 80f * d, 92f * d, 10f * d, d, motionEvidence = parallelEvidence),
+        )
+        assertEquals(
+            TwoFingerIntent.WheelScroll,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 80f * d, 92f * d, 12f * d, d, motionEvidence = parallelEvidence),
+        )
+
+        // 纯对向展开（比例 >= 9% 且 >= 8dp，或绝对值 >= 12dp）直接判为缩放
+        assertEquals(
+            TwoFingerIntent.CanvasZoomPan,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 40f * d, 48f * d, 0f, d),
+        )
+        assertEquals(
+            TwoFingerIntent.CanvasZoomPan,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 200f * d, 212f * d, 0f, d),
+        )
+
+        // 单指锚定（0.55 主导门槛） vs 普通形态（0.80 主导门槛）
+        val anchoredEvidence = TwoFingerMotionEvidence(finger0TravelDp = 0f, finger1TravelDp = 7f, directionCos = 0f)
+        assertEquals(
+            TwoFingerIntent.CanvasZoomPan,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 100f * d, 107f * d, 12f * d, d, motionEvidence = anchoredEvidence),
+        )
+        assertEquals(
+            TwoFingerIntent.WheelScroll,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 100f * d, 107f * d, 12f * d, d, motionEvidence = null),
+        )
+
+        // SnugScroll zoom == 1.03 仍走正常仲裁，> 1.03 强制归属画布缩放平移；ViewOnly 始终画布缩放平移
+        assertEquals(
+            TwoFingerIntent.WheelScroll,
+            TwoFingerGestureArbiter.resolve(
+                SessionControlMode.SnugScroll,
+                100f * d,
+                102f * d,
+                14f * d,
+                d,
+                currentZoom = TwoFingerGestureArbiter.SNUG_ZOOM_PAN_THRESHOLD,
+            ),
+        )
+        assertEquals(
+            TwoFingerIntent.CanvasZoomPan,
+            TwoFingerGestureArbiter.resolve(
+                SessionControlMode.SnugScroll,
+                100f * d,
+                102f * d,
+                14f * d,
+                d,
+                currentZoom = TwoFingerGestureArbiter.SNUG_ZOOM_PAN_THRESHOLD + 0.001f,
+            ),
+        )
+        assertEquals(
+            TwoFingerIntent.CanvasZoomPan,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.ViewOnly, 40f * d, 40f * d, 0f, d),
+        )
+    }
+
+    /** 验证跨密度一致性以及零指距、`NaN` 和无效密度的安全退化防护。 */
+    @Test
+    fun `two finger arbiter is density invariant and guards degenerate or non finite inputs`() {
+        for (density in listOf(1f, 2.75f, 3.5f)) {
+            assertEquals(
+                "density=$density",
+                TwoFingerIntent.CanvasZoomPan,
+                TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 40f * density, 48f * density, 0f, density),
+            )
+            assertEquals(
+                "density=$density",
+                TwoFingerIntent.WheelScroll,
+                TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 50f * density, 55f * density, 12f * density, density),
+            )
+            assertEquals(
+                "density=$density",
+                TwoFingerIntent.Undecided,
+                TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 40f * density, 44f * density, 6f * density, density),
+            )
+        }
+
+        // 零指距、NaN、Infinity 与无效密度均不得抛出异常或误判为缩放
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 0f, 50f, 30f, 2.75f),
+        )
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, Float.NaN, 100f, 40f, 2.75f),
+        )
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 100f, Float.POSITIVE_INFINITY, 40f, 2.75f),
+        )
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 100f, 120f, Float.NaN, 2.75f),
+        )
+        val badEvidence = TwoFingerMotionEvidence(Float.NaN, 12f, Float.POSITIVE_INFINITY)
+        assertEquals(
+            TwoFingerIntent.CanvasZoomPan,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 40f * 2.75f, 48f * 2.75f, 0f, 0f, motionEvidence = badEvidence),
+        )
+        assertEquals(
+            TwoFingerIntent.CanvasZoomPan,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 40f * 2.75f, 48f * 2.75f, 0f, -1f),
+        )
+        assertEquals(
+            TwoFingerIntent.CanvasZoomPan,
+            TwoFingerGestureArbiter.resolve(SessionControlMode.Trackpad, 40f * 2.75f, 48f * 2.75f, 0f, Float.NaN),
+        )
+    }
+
     @Test
     fun `scroll velocity tracker enforces 68ms stall cutoff 105ms window and 2_6x axis lock`() {
         val tracker = ScrollVelocityTracker()

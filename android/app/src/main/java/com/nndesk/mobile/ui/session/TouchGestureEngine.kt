@@ -194,7 +194,8 @@ fun TouchGestureEngine(
                                             allowRemote &&
                                             maxTouchCountInGesture == 2 &&
                                             twoFinger.intent == TwoFingerIntent.Undecided &&
-                                            (nowMs - twoFinger.downTimeMs) <= TWO_FINGER_TAP_MAX_MS
+                                            (nowMs - twoFinger.downTimeMs) <= TWO_FINGER_TAP_MAX_MS &&
+                                            twoFinger.isEligibleForTwoFingerTap()
                                         ) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             val u = latestCursorU.value
@@ -279,13 +280,20 @@ fun TouchGestureEngine(
                                     singleTouchScrolling = false
                                     singleTouchLongPressDragArmed = false
 
-                                    val p0 = pressedChanges[0].position
-                                    val p1 = pressedChanges[1].position
-                                    twoFinger.onFrame(
-                                        x0 = p0.x,
-                                        y0 = p0.y,
-                                        x1 = p1.x,
-                                        y1 = p1.y,
+                                    val (firstPointer, secondPointer) = selectTwoFingerPair(
+                                        items = pressedChanges,
+                                        active = twoFinger.active,
+                                        pointerId0 = twoFinger.pointerId0,
+                                        pointerId1 = twoFinger.pointerId1,
+                                        idOf = { it.id.value },
+                                    )
+                                    twoFinger.onFrameWithIds(
+                                        id0 = firstPointer.id.value,
+                                        x0 = firstPointer.position.x,
+                                        y0 = firstPointer.position.y,
+                                        id1 = secondPointer.id.value,
+                                        x1 = secondPointer.position.x,
+                                        y1 = secondPointer.position.y,
                                         nowMs = nowMs,
                                         mode = mode,
                                         geo = geo,
