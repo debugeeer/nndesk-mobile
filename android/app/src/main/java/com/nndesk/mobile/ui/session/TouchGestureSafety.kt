@@ -301,7 +301,8 @@ internal class TwoFingerGestureTracker {
         if (spanDeltaPx.isFinite()) {
             maxSpanDeltaDp = max(maxSpanDeltaDp, spanDeltaPx / safeDensity)
         }
-        if (intent == TwoFingerIntent.Undecided) {
+        val wasUndecided = intent == TwoFingerIntent.Undecided
+        if (wasUndecided) {
             val v0x = x0 - initialX0
             val v0y = y0 - initialY0
             val v1x = x1 - initialX1
@@ -330,12 +331,28 @@ internal class TwoFingerGestureTracker {
                 ),
             )
         }
-        val dx = cx - prevCentroidX
-        val dy = cy - prevCentroidY
+        val justLocked = wasUndecided && intent != TwoFingerIntent.Undecided
+        val frameDx = cx - prevCentroidX
+        val frameDy = cy - prevCentroidY
+        val outputDx = if (justLocked) cx - initialCentroidX else frameDx
+        val outputDy = if (justLocked) cy - initialCentroidY else frameDy
+        val referenceSpan = if (justLocked) initialSpanPx else prevSpanPx
         when (intent) {
+            TwoFingerIntent.Undecided -> {
+                if (allowRemote && mode != SessionInteractionMode.VIEW_ONLY) {
+                    refs.scrollVelocityTracker.addSample(nowMs, frameDx, frameDy, safeDensity)
+                } else {
+                    refs.wheelAccumulator.reset()
+                    refs.scrollVelocityTracker.reset()
+                }
+            }
             TwoFingerIntent.CanvasZoomPan -> {
-                val zoomMul = if (prevSpanPx > 4f && span > 4f) span / prevSpanPx else 1f
-                onTransformChanged(geo.applyPinchAndPan(cx, cy, zoomMul, dx, dy))
+                if (justLocked) {
+                    refs.wheelAccumulator.reset()
+                    refs.scrollVelocityTracker.reset()
+                }
+                val zoomMul = if (referenceSpan > 4f && span > 4f) span / referenceSpan else 1f
+                onTransformChanged(geo.applyPinchAndPan(cx, cy, zoomMul, outputDx, outputDy))
             }
             TwoFingerIntent.WheelScroll -> if (allowRemote) {
                 if (mode == SessionInteractionMode.TOUCH || mode == SessionInteractionMode.SCROLL) {
@@ -345,12 +362,15 @@ internal class TwoFingerGestureTracker {
                         ctrl.sendMouseMove(dispId, norm.x, norm.y)
                     }
                 }
-                refs.scrollVelocityTracker.addSample(nowMs, dx, dy, density)
-                refs.wheelAccumulator.consumePanDelta(dx, dy, density)?.let { (wx, wy) ->
+                // 速度采样始终只接收真实逐帧增量，防止锁定瞬间回放累计首段位移导致慢滑飞滚
+                refs.scrollVelocityTracker.addSample(nowMs, frameDx, frameDy, safeDensity)
+                refs.wheelAccumulator.consumePanDelta(outputDx, outputDy, safeDensity)?.let { (wx, wy) ->
                     ctrl.sendMouseWheel(wx, wy, highRes = true)
                 }
+            } else {
+                refs.wheelAccumulator.reset()
+                refs.scrollVelocityTracker.reset()
             }
-            TwoFingerIntent.Undecided -> Unit
         }
         prevSpanPx = span
         prevCentroidX = cx
@@ -381,6 +401,88 @@ internal class TwoFingerGestureTracker {
     companion object {
         private const val TWO_FINGER_TAP_MAX_TRAVEL_DP: Float = 6f
         private const val TWO_FINGER_TAP_MAX_SPAN_DELTA_DP: Float = 6f
+    }
+}
+
+/**
+ * 单指 `SCROLL` 模式的判定期速度采集与首段位移回放器。
+ *
+ * 设计原因：把首段位移回放与逐帧速度隔离逻辑从 `TouchGestureEngine` Compose 协程循环抽离，
+ * 避免单文件膨胀并支持纯 JVM 单元测试直接覆盖慢滑防飞滚、首段补发及切入拖拽/平移时清零。
+ */
+internal class SingleTouchScrollTracker {
+    private var downX: Float = 0f
+    private var downY: Float = 0f
+    private var prevX: Float = 0f
+    private var prevY: Float = 0f
+
+    /** 单指按下时记录锚点并重置滚轮余量与速度采样。 */
+    fun onDown(x: Float, y: Float, refs: TouchGestureRuntimeRefs) {
+        if (!x.isFinite() || !y.isFinite()) return
+        downX = x
+        downY = y
+        prevX = x
+        prevY = y
+        refs.wheelAccumulator.reset()
+        refs.scrollVelocityTracker.reset()
+    }
+
+    /** 判定期内以真实逐帧增量写入速度采样；若禁用远端或改入拖拽/平移则立即清零防泄漏。 */
+    fun onPreScrollMove(
+        x: Float,
+        y: Float,
+        nowMs: Long,
+        density: Float,
+        canCollectScroll: Boolean,
+        refs: TouchGestureRuntimeRefs,
+    ) {
+        if (!x.isFinite() || !y.isFinite()) return
+        val frameDx = x - prevX
+        val frameDy = y - prevY
+        prevX = x
+        prevY = y
+        if (canCollectScroll) {
+            refs.scrollVelocityTracker.addSample(nowMs, frameDx, frameDy, density)
+        } else {
+            resetBuffers(refs)
+        }
+    }
+
+    /**
+     * 滚动期输出滚轮与速度采样：进入滚动首帧（[justEntered]）保留判定期样本并回放累计位移，
+     * 速度采样器始终只接收真实逐帧增量 `(frameDx, frameDy)`，防止慢滑在解锁瞬间飞滚。
+     */
+    fun onScrollMove(
+        x: Float,
+        y: Float,
+        nowMs: Long,
+        density: Float,
+        justEntered: Boolean,
+        allowRemote: Boolean,
+        refs: TouchGestureRuntimeRefs,
+        onWheelStep: (Int, Int) -> Unit,
+    ) {
+        if (!x.isFinite() || !y.isFinite()) return
+        val frameDx = x - prevX
+        val frameDy = y - prevY
+        prevX = x
+        prevY = y
+        if (!allowRemote) {
+            resetBuffers(refs)
+            return
+        }
+        val outputDx = if (justEntered) x - downX else frameDx
+        val outputDy = if (justEntered) y - downY else frameDy
+        refs.scrollVelocityTracker.addSample(nowMs, frameDx, frameDy, density)
+        refs.wheelAccumulator.consumePanDelta(outputDx, outputDy, density)?.let { (wx, wy) ->
+            onWheelStep(wx, wy)
+        }
+    }
+
+    /** 改入长按拖拽、直接拖拽、键盘遮挡平移或抬手未进入滚动时清零速度与滚轮余量。 */
+    fun resetBuffers(refs: TouchGestureRuntimeRefs) {
+        refs.wheelAccumulator.reset()
+        refs.scrollVelocityTracker.reset()
     }
 }
 

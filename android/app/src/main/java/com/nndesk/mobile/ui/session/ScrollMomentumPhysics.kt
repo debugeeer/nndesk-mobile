@@ -96,7 +96,7 @@ class ScrollVelocityTracker {
  * - 任何新触控落下时调用 [brake] 可在第 1 毫秒立即刹停并返回是否命中急停，配合 [MomentumBrakeState] 杜绝误点链接。
  */
 class InertialScrollEngine(
-    dpPerWheelNotch: Float = DEFAULT_DP_PER_NOTCH,
+    dpPerWheelNotch: Float = WheelScrollAccumulator.DEFAULT_DP_PER_WHEEL_NOTCH,
 ) {
     private val accumulator = WheelScrollAccumulator(dpPerWheelNotch = dpPerWheelNotch)
     private var vxDpPerSec: Double = 0.0
@@ -160,7 +160,6 @@ class InertialScrollEngine(
         const val STOP_SPEED_DP_S: Double = 22.0
         const val MIN_DT_SEC: Double = 1.0 / 240.0
         const val MAX_DT_SEC: Double = 0.05
-        private const val DEFAULT_DP_PER_NOTCH: Float = 34f
 
         /** 计算给定物理帧间隔 `dtSec` 对应的帧率无关指数衰减系数 `0.95^(dt * 60)`。 */
         fun decayFactor(dtSec: Double): Double = DECAY_PER_60HZ_FRAME.pow(dtSec * 60.0)
@@ -201,7 +200,7 @@ class MomentumBrakeState {
  * 手指上滑（`dyPx < 0`）发出负向 `deltaY`（页面向下滚动），手指下滑（`dyPx > 0`）发出正向 `deltaY`（向上滚动）。
  */
 class WheelScrollAccumulator(
-    private val dpPerWheelNotch: Float = 34f,
+    private val dpPerWheelNotch: Float = DEFAULT_DP_PER_WHEEL_NOTCH,
 ) {
     private var remainderMicroX: Float = 0f
     private var remainderMicroY: Float = 0f
@@ -235,5 +234,7 @@ class WheelScrollAccumulator(
 
     companion object {
         const val MICRO_STEPS_PER_NOTCH: Float = 120f
+        /** 滚轮累积器与惯性衰减引擎共享的默认每刻度物理位移（`dp`），保持 34f 不变。 */
+        const val DEFAULT_DP_PER_WHEEL_NOTCH: Float = 34f
     }
 }

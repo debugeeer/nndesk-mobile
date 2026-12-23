@@ -353,4 +353,24 @@ class PointerPhysicsTest {
         assertFalse(eng60.isCoasting)
         assertFalse(eng60.brake())
     }
+
+    /** 验证滚轮累积器与惯性衰减引擎共享同一 `34f` 默认每刻度物理位移常量。 */
+    @Test
+    fun `wheel accumulator and inertial engine share default 34dp notch constant`() {
+        assertEquals(34f, WheelScrollAccumulator.DEFAULT_DP_PER_WHEEL_NOTCH, 0f)
+        val defaultWheel = WheelScrollAccumulator()
+        val explicitWheel = WheelScrollAccumulator(WheelScrollAccumulator.DEFAULT_DP_PER_WHEEL_NOTCH)
+        assertEquals(
+            explicitWheel.consumePanDelta(0f, 34f * 2.75f, 2.75f),
+            defaultWheel.consumePanDelta(0f, 34f * 2.75f, 2.75f),
+        )
+
+        val initial = ScrollMomentumVelocity(vxDpPerSec = 0.0, vyDpPerSec = 900.0)
+        val defaultEngine = InertialScrollEngine().apply { start(initial) }
+        val explicitEngine = InertialScrollEngine(WheelScrollAccumulator.DEFAULT_DP_PER_WHEEL_NOTCH).apply { start(initial) }
+        assertEquals(
+            explicitEngine.step(1.0 / 60.0, 2.75f),
+            defaultEngine.step(1.0 / 60.0, 2.75f),
+        )
+    }
 }
