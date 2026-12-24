@@ -5,6 +5,7 @@ import com.nndesk.mobile.bridge.RemoteSessionController
 import com.nndesk.mobile.bridge.SessionInteractionMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -147,7 +148,7 @@ class TwoFingerGestureTrackerTest {
         }.`when`(ctrl).sendMouseWheel(anyInt(), anyInt(), anyBoolean())
         val transforms = mutableListOf<ViewportTransform>()
 
-        // 1. 先锁定滚轮并写入速度样本，再向累加器存入 0.2dp（约 0.71 微步 < 1 微步）的未发射余数
+        // 1. 先锁定滚轮并连续采集两帧高速样本（满足 < 68ms 且换指前存在真实有效速度），再存入 0.2dp 未发射余数
         feedFrame(tracker, id0 = 1L, x0 = 100f, y0 = 100f, id1 = 2L, x1 = 300f, y1 = 100f, nowMs = 500L, ctrl = ctrl, refs = refs, onTransform = { transforms += it })
         feedFrame(
             tracker,
@@ -162,13 +163,27 @@ class TwoFingerGestureTrackerTest {
             refs = refs,
             onTransform = { transforms += it },
         )
+        feedFrame(
+            tracker,
+            id0 = 1L,
+            x0 = 100f,
+            y0 = 100f + 24f * density,
+            id1 = 2L,
+            x1 = 300f,
+            y1 = 100f + 24f * density,
+            nowMs = 532L,
+            ctrl = ctrl,
+            refs = refs,
+            onTransform = { transforms += it },
+        )
         assertEquals(TwoFingerIntent.WheelScroll, tracker.intent)
         val emittedBeforeReplace = wheelEvents.size
         assertTrue(emittedBeforeReplace > 0)
+        assertNotNull("换指前必须存在有效速度样本，防止空测假阳性", refs.scrollVelocityTracker.computeLaunchVelocity(532L))
         refs.wheelAccumulator.reset()
         assertNull(refs.wheelAccumulator.consumePanDelta(0f, 0.2f * density, density))
 
-        // 2. 指 2 离屏被指 3 替换且质心与指距大幅跳变 -> 必须重锚清余量，零突发滚轮、零缩放、保留原起始时间
+        // 2. 指 2 离屏被指 3 替换（距上一帧 0ms < 68ms）且质心与指距大幅跳变 -> 必须重锚清余量与速度
         val replacedPair = selectTwoFingerPair(
             items = listOf(1L to 0, 3L to 0),
             active = tracker.active,
@@ -186,7 +201,7 @@ class TwoFingerGestureTrackerTest {
             id1 = 3L,
             x1 = 600f,
             y1 = 100f + 232f * density,
-            nowMs = 600L,
+            nowMs = 532L,
             ctrl = ctrl,
             refs = refs,
             onTransform = { transforms += it },
@@ -196,7 +211,7 @@ class TwoFingerGestureTrackerTest {
         assertEquals(500L, tracker.downTimeMs)
         assertEquals(TwoFingerIntent.Undecided, tracker.intent)
         assertEquals(emittedBeforeReplace, wheelEvents.size)
-        assertNull(refs.scrollVelocityTracker.computeLaunchVelocity(600L))
+        assertNull(refs.scrollVelocityTracker.computeLaunchVelocity(532L))
         assertTrue(transforms.isEmpty())
         // 若旧 0.71 微步余数未被清空，再喂 0.2dp 会凑满 1.41 微步并返回 (0, 1)
         assertNull(refs.wheelAccumulator.consumePanDelta(0f, 0.2f * density, density))
@@ -321,20 +336,21 @@ class TwoFingerGestureTrackerTest {
         }.`when`(ctrl).sendMouseWheel(anyInt(), anyInt(), anyBoolean())
         val transforms = mutableListOf<ViewportTransform>()
 
-        // 1. 捏合 100 -> 104 -> 108 -> 112dp：先向累加器与速度器埋入残留，锁定缩放时必须清零并完整回放 112/100=1.12
-        refs.wheelAccumulator.consumePanDelta(0f, 0.2f * density, density)
+        // 1. 捏合 100 -> 104 -> 108 -> 112dp（判定期带 0 -> 4 -> 8dp 质心移动形成真实速度样本），锁定前断言速度有效再验证锁定时清零并回放 1.12x
         val center = 500f
         fun feedSpan(spanDp: Float, t: Long, cyOffsetDp: Float = 0f) {
             val half = spanDp * 0.5f * density
             val cy = 500f + cyOffsetDp * density
             feedFrame(tracker, 1L, center - half, cy, 2L, center + half, cy, t, ctrl, refs) { transforms += it }
         }
-        feedSpan(100f, 0L)
-        feedSpan(104f, 16L)
-        feedSpan(108f, 32L)
+        feedSpan(100f, 0L, cyOffsetDp = 0f)
+        feedSpan(104f, 16L, cyOffsetDp = 4f)
+        feedSpan(108f, 32L, cyOffsetDp = 8f)
         assertEquals(TwoFingerIntent.Undecided, tracker.intent)
         assertTrue(transforms.isEmpty())
-        feedSpan(112f, 48L)
+        assertNotNull("锁定缩放前必须存在真实速度样本，防止空测假阳性", refs.scrollVelocityTracker.computeLaunchVelocity(32L))
+        assertNull(refs.wheelAccumulator.consumePanDelta(0f, 0.2f * density, density))
+        feedSpan(112f, 48L, cyOffsetDp = 8f)
         assertEquals(TwoFingerIntent.CanvasZoomPan, tracker.intent)
         assertEquals(1.12f, transforms.single().zoom, 0.002f)
         // 锁定缩放后继续平行移动仍保持 CanvasZoomPan，且滚轮余量与速度已清零
@@ -429,6 +445,98 @@ class TwoFingerGestureTrackerTest {
         assertFalse(twoFinger.active)
         assertEquals(TwoFingerIntent.Undecided, twoFinger.intent)
         assertNull(refs.wheelAccumulator.consumePanDelta(0f, 0.2f * density, density))
+    }
+
+    /** 验证 `allowRemote: false -> true` 恢复瞬间不补发禁用期间累积位移，且不误触右键。 */
+    @Test
+    fun `does not replay movement accumulated while remote input is suppressed`() {
+        val refs = TouchGestureRuntimeRefs()
+        val single = SingleTouchScrollTracker()
+        val wheels = mutableListOf<Pair<Int, Int>>()
+
+        // 1. 单指判定期：按下(false) -> 移 100dp(false) -> 恢复(true) -> 再移 1dp(true) 仅输出约 3 微步（而非 356 微步）
+        single.onDown(100f, 100f, refs, allowRemote = false)
+        single.onPreScrollMove(100f, 100f + 100f * density, 16L, density, canCollectScroll = false, refs = refs)
+        single.onScrollMove(100f, 100f + 100f * density, 32L, density, justEntered = true, allowRemote = true, refs = refs) { wx, wy ->
+            wheels += wx to wy
+        }
+        assertTrue("恢复首帧应只重锚不补发", wheels.isEmpty())
+        single.onScrollMove(100f, 100f + 101f * density, 48L, density, justEntered = false, allowRemote = true, refs = refs) { wx, wy ->
+            wheels += wx to wy
+        }
+        val singleTotal = wheels.sumOf { it.second }
+        assertTrue("恢复后移 1dp 应输出约 3..4 微步，实际=$singleTotal", singleTotal in 3..4)
+
+        // 2. 单指已滚动期：禁用移 100dp -> 恢复重锚 -> 再移 1dp 同样只输出约 3..4 微步
+        wheels.clear()
+        single.onScrollMove(100f, 100f + 201f * density, 64L, density, justEntered = false, allowRemote = false, refs = refs) { wx, wy ->
+            wheels += wx to wy
+        }
+        single.onScrollMove(100f, 100f + 201f * density, 80L, density, justEntered = false, allowRemote = true, refs = refs) { wx, wy ->
+            wheels += wx to wy
+        }
+        assertTrue(wheels.isEmpty())
+        single.onScrollMove(100f, 100f + 202f * density, 96L, density, justEntered = false, allowRemote = true, refs = refs) { wx, wy ->
+            wheels += wx to wy
+        }
+        assertTrue(wheels.sumOf { it.second } in 3..4)
+
+        // 3. 双指 Undecided 禁用期移 100dp -> 恢复重锚 -> 再移 1dp 保持 Undecided 且拒绝右键 -> 移至 12dp 仅补发约 42 微步
+        val twoFinger = TwoFingerGestureTracker()
+        val ctrl = mock(RemoteSessionController::class.java)
+        val twoFingerWheels = mutableListOf<Pair<Int, Int>>()
+        doAnswer { invocation ->
+            twoFingerWheels += invocation.getArgument<Int>(0) to invocation.getArgument<Int>(1)
+            null
+        }.`when`(ctrl).sendMouseWheel(anyInt(), anyInt(), anyBoolean())
+
+        feedFrame(twoFinger, 1L, 100f, 100f, 2L, 300f, 100f, 100L, ctrl, refs, allowRemote = true)
+        feedFrame(twoFinger, 1L, 100f, 100f + 100f * density, 2L, 300f, 100f + 100f * density, 116L, ctrl, refs, allowRemote = false)
+        assertTrue(twoFingerWheels.isEmpty())
+        feedFrame(twoFinger, 1L, 100f, 100f + 100f * density, 2L, 300f, 100f + 100f * density, 132L, ctrl, refs, allowRemote = true)
+        assertTrue(twoFingerWheels.isEmpty())
+        assertEquals(TwoFingerIntent.Undecided, twoFinger.intent)
+        assertFalse(twoFinger.isEligibleForTwoFingerTap())
+        feedFrame(twoFinger, 1L, 100f, 100f + 101f * density, 2L, 300f, 100f + 101f * density, 148L, ctrl, refs, allowRemote = true)
+        assertEquals(TwoFingerIntent.Undecided, twoFinger.intent)
+        assertTrue(twoFingerWheels.isEmpty())
+        feedFrame(twoFinger, 1L, 100f, 100f + 112f * density, 2L, 300f, 100f + 112f * density, 164L, ctrl, refs, allowRemote = true)
+        assertEquals(TwoFingerIntent.WheelScroll, twoFinger.intent)
+        val totalAfterRecover = twoFingerWheels.sumOf { it.second }
+        assertTrue("双指恢复后移 12dp 应仅输出约 42 微步，实际=$totalAfterRecover", totalAfterRecover in 41..43)
+    }
+
+    /** 验证单指与双指 125dp/s 匀速滑动均低于 140dp/s 不起滑，而 16ms/10dp 快速甩动正常起滑。 */
+    @Test
+    fun `velocity tracker rejects 125dp_s steady drag and launches fast flicks`() {
+        val refs = TouchGestureRuntimeRefs()
+        val single = SingleTouchScrollTracker()
+
+        // 1. 单指 125dp/s（0/16/32/48/64/80ms，每步 2dp，release=84ms）：真实区间 8dp / 68ms = 117.65dp/s < 140dp/s
+        single.onDown(100f, 100f, refs)
+        for ((t, dp) in listOf(16L to 2f, 32L to 4f, 48L to 6f, 64L to 8f)) {
+            single.onPreScrollMove(100f, 100f + dp * density, t, density, canCollectScroll = true, refs = refs)
+        }
+        single.onScrollMove(100f, 100f + 10f * density, 80L, density, justEntered = true, allowRemote = true, refs = refs) { _, _ -> }
+        assertNull("单指 125dp/s 不得起滑", refs.scrollVelocityTracker.computeLaunchVelocity(84L))
+
+        // 2. 双指 125dp/s（0/16/32/48/64/80/96ms，每步 2dp，release=100ms）：真实区间 10dp / 84ms = 119.05dp/s < 140dp/s
+        val twoFinger = TwoFingerGestureTracker()
+        val ctrl = mock(RemoteSessionController::class.java)
+        for ((t, dp) in listOf(0L to 0f, 16L to 2f, 32L to 4f, 48L to 6f, 64L to 8f, 80L to 10f, 96L to 12f)) {
+            feedFrame(twoFinger, 1L, 100f, 100f + dp * density, 2L, 300f, 100f + dp * density, t, ctrl, refs)
+        }
+        assertEquals(TwoFingerIntent.WheelScroll, twoFinger.intent)
+        assertNull("双指 125dp/s 不得起滑", refs.scrollVelocityTracker.computeLaunchVelocity(100L))
+
+        // 3. 快速甩动 16ms/10dp（625dp/s）：20dp / 36ms = 555.56dp/s 正常起滑
+        twoFinger.reset()
+        for ((t, dp) in listOf(0L to 0f, 16L to 10f, 32L to 20f, 48L to 30f)) {
+            feedFrame(twoFinger, 1L, 100f, 100f + dp * density, 2L, 300f, 100f + dp * density, t, ctrl, refs)
+        }
+        val fastVel = refs.scrollVelocityTracker.computeLaunchVelocity(52L)
+        assertNotNull("快速甩动 16ms/10dp 应正常起滑", fastVel)
+        assertTrue("实际速度=${fastVel!!.vyDpPerSec}", fastVel.vyDpPerSec > 500.0)
     }
 
     /** 统一调用 [TwoFingerGestureTracker.onFrameWithIds]，减少测试样板并固定视口与密度条件。 */

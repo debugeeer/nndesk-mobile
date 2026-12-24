@@ -190,6 +190,7 @@ internal class TwoFingerGestureTracker {
     var maxCentroidTravelDp: Float = 0f
     var maxSpanDeltaDp: Float = 0f
     private var replacedPointerDuringGesture: Boolean = false
+    private var remoteInputWasSuppressed: Boolean = false
     var intent: TwoFingerIntent = TwoFingerIntent.Undecided
 
     /** 当前双指周期内未发生换指且未超过短滑与微捏合门槛时，才允许抬手判为双指轻点右键。 */
@@ -289,6 +290,7 @@ internal class TwoFingerGestureTracker {
             prevCentroidX = cx
             prevCentroidY = cy
             intent = TwoFingerIntent.Undecided
+            remoteInputWasSuppressed = mode != SessionInteractionMode.VIEW_ONLY && !allowRemote
             refs.wheelAccumulator.reset()
             refs.scrollVelocityTracker.reset()
             return
@@ -300,6 +302,31 @@ internal class TwoFingerGestureTracker {
         }
         if (spanDeltaPx.isFinite()) {
             maxSpanDeltaDp = max(maxSpanDeltaDp, spanDeltaPx / safeDensity)
+        }
+        if (mode != SessionInteractionMode.VIEW_ONLY && !allowRemote) {
+            refs.wheelAccumulator.reset()
+            refs.scrollVelocityTracker.reset()
+            remoteInputWasSuppressed = true
+            return
+        }
+        if (remoteInputWasSuppressed) {
+            remoteInputWasSuppressed = false
+            refs.wheelAccumulator.reset()
+            refs.scrollVelocityTracker.reset()
+            if (intent == TwoFingerIntent.Undecided) {
+                initialX0 = x0
+                initialY0 = y0
+                initialX1 = x1
+                initialY1 = y1
+                initialSpanPx = span
+                initialCentroidX = cx
+                initialCentroidY = cy
+            }
+            // 保留 downTimeMs 与历史最大位移防右键误触；重锚当前帧后直接返回，绝不补发禁用期位移。
+            prevSpanPx = span
+            prevCentroidX = cx
+            prevCentroidY = cy
+            return
         }
         val wasUndecided = intent == TwoFingerIntent.Undecided
         if (wasUndecided) {
@@ -395,6 +422,7 @@ internal class TwoFingerGestureTracker {
         maxCentroidTravelDp = 0f
         maxSpanDeltaDp = 0f
         replacedPointerDuringGesture = false
+        remoteInputWasSuppressed = false
         intent = TwoFingerIntent.Undecided
     }
 
@@ -415,19 +443,23 @@ internal class SingleTouchScrollTracker {
     private var downY: Float = 0f
     private var prevX: Float = 0f
     private var prevY: Float = 0f
+    private var anchorValid: Boolean = false
 
-    /** 单指按下时记录锚点并重置滚轮余量与速度采样。 */
-    fun onDown(x: Float, y: Float, refs: TouchGestureRuntimeRefs) {
-        if (!x.isFinite() || !y.isFinite()) return
+    /** 单指按下时记录锚点并重置滚轮余量与速度采样；若远端输入被禁用则标记锚点待重锚。 */
+    fun onDown(x: Float, y: Float, refs: TouchGestureRuntimeRefs, allowRemote: Boolean = true) {
+        if (!x.isFinite() || !y.isFinite() || !allowRemote) {
+            invalidateAnchorAndBuffers(refs)
+            return
+        }
         downX = x
         downY = y
         prevX = x
         prevY = y
-        refs.wheelAccumulator.reset()
-        refs.scrollVelocityTracker.reset()
+        anchorValid = true
+        resetBuffers(refs)
     }
 
-    /** 判定期内以真实逐帧增量写入速度采样；若禁用远端或改入拖拽/平移则立即清零防泄漏。 */
+    /** 判定期内以真实逐帧增量写入速度采样；若禁用远端或改入拖拽/平移则失效锚点并清零防恢复补发。 */
     fun onPreScrollMove(
         x: Float,
         y: Float,
@@ -437,20 +469,30 @@ internal class SingleTouchScrollTracker {
         refs: TouchGestureRuntimeRefs,
     ) {
         if (!x.isFinite() || !y.isFinite()) return
+        if (!canCollectScroll) {
+            invalidateAnchorAndBuffers(refs)
+            return
+        }
+        if (!anchorValid) {
+            downX = x
+            downY = y
+            prevX = x
+            prevY = y
+            anchorValid = true
+            return
+        }
         val frameDx = x - prevX
         val frameDy = y - prevY
         prevX = x
         prevY = y
-        if (canCollectScroll) {
-            refs.scrollVelocityTracker.addSample(nowMs, frameDx, frameDy, density)
-        } else {
-            resetBuffers(refs)
-        }
+        refs.scrollVelocityTracker.addSample(nowMs, frameDx, frameDy, density)
     }
 
     /**
-     * 滚动期输出滚轮与速度采样：进入滚动首帧（[justEntered]）保留判定期样本并回放累计位移，
-     * 速度采样器始终只接收真实逐帧增量 `(frameDx, frameDy)`，防止慢滑在解锁瞬间飞滚。
+     * 滚动期输出滚轮与速度采样：
+     * - `!allowRemote` 时失效锚点并清零缓冲；
+     * - 恢复首帧（`!anchorValid`）仅重锚并跳过本帧发射与采样，避免补发禁用期位移；
+     * - 正常解锁首帧（[justEntered]）保留判定期样本并回放累计位移，速度始终只接收真实逐帧增量。
      */
     fun onScrollMove(
         x: Float,
@@ -463,14 +505,22 @@ internal class SingleTouchScrollTracker {
         onWheelStep: (Int, Int) -> Unit,
     ) {
         if (!x.isFinite() || !y.isFinite()) return
+        if (!allowRemote) {
+            invalidateAnchorAndBuffers(refs)
+            return
+        }
+        if (!anchorValid) {
+            downX = x
+            downY = y
+            prevX = x
+            prevY = y
+            anchorValid = true
+            return
+        }
         val frameDx = x - prevX
         val frameDy = y - prevY
         prevX = x
         prevY = y
-        if (!allowRemote) {
-            resetBuffers(refs)
-            return
-        }
         val outputDx = if (justEntered) x - downX else frameDx
         val outputDy = if (justEntered) y - downY else frameDy
         refs.scrollVelocityTracker.addSample(nowMs, frameDx, frameDy, density)
@@ -479,7 +529,13 @@ internal class SingleTouchScrollTracker {
         }
     }
 
-    /** 改入长按拖拽、直接拖拽、键盘遮挡平移或抬手未进入滚动时清零速度与滚轮余量。 */
+    /** 改入长按拖拽、直接拖拽、键盘遮挡平移、禁用远端或抬手未进入滚动时失效锚点并清零缓冲。 */
+    fun invalidateAnchorAndBuffers(refs: TouchGestureRuntimeRefs) {
+        anchorValid = false
+        resetBuffers(refs)
+    }
+
+    /** 仅清零速度采样器与滚轮累积器缓冲。 */
     fun resetBuffers(refs: TouchGestureRuntimeRefs) {
         refs.wheelAccumulator.reset()
         refs.scrollVelocityTracker.reset()

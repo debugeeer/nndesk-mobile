@@ -42,18 +42,21 @@ class ScrollVelocityTracker {
     }
 
     /**
-     * 离手瞬间计算惯性起滑初速度；若样本不足、离手前停顿超时或速度低于起滑阈值则返回 `null`。
+     * 离手瞬间计算惯性起滑初速度；使用成对差分区间（至少 2 个样本，累加 `drop(1)`）对齐 `[first.timeMs, releaseTimeMs]`，
+     * 避免把首样本之前的位移错误计入时间窗导致低于 `140dp/s` 的匀速滑动误触发惯性。
      */
     fun computeLaunchVelocity(releaseTimeMs: Long): ScrollMomentumVelocity? {
         val last = samples.lastOrNull() ?: return null
         if (releaseTimeMs - last.timeMs > STALL_CUTOFF_MS) return null
 
         val recent = samples.filter { (releaseTimeMs - it.timeMs) <= VELOCITY_WINDOW_MS }
-        val first = recent.firstOrNull() ?: return null
+        if (recent.size < 2) return null
+        val first = recent.first()
         val spanSec = (releaseTimeMs - first.timeMs).coerceAtLeast(MIN_SPAN_MS).toDouble() / 1000.0
+        val measured = recent.drop(1)
 
-        var vx = recent.sumOf { it.dxDp } / spanSec
-        var vy = recent.sumOf { it.dyDp } / spanSec
+        var vx = measured.sumOf { it.dxDp } / spanSec
+        var vy = measured.sumOf { it.dyDp } / spanSec
 
         // 2.6x 主轴锁定防斜漂：纵向刷网页/文档时抑制轻微手抖引起的横向抖动
         if (abs(vy) > abs(vx) * AXIS_LOCK_RATIO) {

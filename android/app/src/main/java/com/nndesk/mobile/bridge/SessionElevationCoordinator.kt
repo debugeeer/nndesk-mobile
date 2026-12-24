@@ -146,6 +146,14 @@ internal class SessionElevationCoordinator(
         return handled
     }
 
+    /** 外部已通过代次闸门原子归约回执后，若脱离等待态则取消超时定时器，防止误弹超时提示。 */
+    fun cancelTimeoutIfIdle() {
+        if (!state.value.inputElevationPending) {
+            timeoutJob?.cancel()
+            timeoutJob = null
+        }
+    }
+
     /** 换代或断开时清空横幅与等待态并撤销超时定时器。 */
     fun reset() {
         timeoutJob?.cancel()

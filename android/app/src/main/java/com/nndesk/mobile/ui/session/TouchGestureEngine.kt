@@ -257,7 +257,7 @@ fun TouchGestureEngine(
                                             }
                                         }
                                         if (!singleTouchScrolling) {
-                                            singleScroll.resetBuffers(refs)
+                                            singleScroll.invalidateAnchorAndBuffers(refs)
                                         }
                                     }
 
@@ -282,7 +282,7 @@ fun TouchGestureEngine(
                                         ctrl.sendMouseButton(RemoteMouseButton.LEFT, false, dispId)
                                     }
                                     if (singleTouchActive) {
-                                        singleScroll.resetBuffers(refs)
+                                        singleScroll.invalidateAnchorAndBuffers(refs)
                                     }
                                     singleTouchActive = false
                                     singleTouchPanningViewport = false
@@ -390,8 +390,8 @@ fun TouchGestureEngine(
                                                 singleDownY = y
                                                 prevSingleX = x
                                                 prevSingleY = y
-                                                // TOUCH 与 SCROLL 共用按下入口时始终同步锚点，避免中途切模式后用旧起点回放首段滚轮
-                                                singleScroll.onDown(x, y, refs)
+                                                // TOUCH 与 SCROLL 共用按下入口时始终同步锚点，并在禁用远端时置失效等待恢复重锚
+                                                singleScroll.onDown(x, y, refs, allowRemote = allowRemote)
                                                 holdCheckJob?.cancel()
                                                 holdCheckJob = launch {
                                                     if (mode == SessionInteractionMode.SCROLL && latestLongPressDrag.value) {
@@ -431,7 +431,7 @@ fun TouchGestureEngine(
                                                 holdCheckJob?.cancel()
                                                 when {
                                                     singleTouchLongPressDragArmed && allowRemote -> {
-                                                        singleScroll.resetBuffers(refs)
+                                                        singleScroll.invalidateAnchorAndBuffers(refs)
                                                         singleTouchLongPressDragArmed = false
                                                         refs.directTouchDragging = true
                                                         geo.containerToNormalized(singleDownX, singleDownY, true)?.let { s ->
@@ -449,11 +449,11 @@ fun TouchGestureEngine(
                                                         }
                                                     }
                                                     keyboardOccluding -> {
-                                                        singleScroll.resetBuffers(refs)
+                                                        singleScroll.invalidateAnchorAndBuffers(refs)
                                                         singleTouchPanningViewport = true
                                                     }
                                                     mode == SessionInteractionMode.TOUCH && allowRemote -> {
-                                                        singleScroll.resetBuffers(refs)
+                                                        singleScroll.invalidateAnchorAndBuffers(refs)
                                                         refs.directTouchDragging = true
                                                         geo.containerToNormalized(singleDownX, singleDownY, true)?.let { s ->
                                                             ctrl.sendMouseMove(dispId, s.x, s.y)

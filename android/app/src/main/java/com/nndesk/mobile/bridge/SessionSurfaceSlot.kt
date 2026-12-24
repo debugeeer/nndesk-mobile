@@ -47,6 +47,18 @@ internal class SessionSurfaceSlot(
         old
     }
 
+    /** 仅当槽位仍持有 [expected] 时原子摘除，防止过期代次误摘或重复回收已接管的新句柄。 */
+    fun takeSessionIfSame(expected: MobileRemoteSessionInterface): Boolean = synchronized(lock) {
+        if (session !== expected) return@synchronized false
+        session = null
+        attachedHandle = 0L
+        attachedSurface = null
+        attachedWidth = 0
+        attachedHeight = 0
+        attachedGeneration = 0L
+        true
+    }
+
     /**
      * 缓存并串行绑定硬件解码 `Surface`：
      * - 全程在 `synchronized(lock)` 内完成 JNI `attach`/`detach` 串行化，根除 `Dispatchers.IO` 复挂与主线程 `surfaceDestroyed` 的 `ANativeWindow` 释放后使用竞态；

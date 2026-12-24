@@ -35,7 +35,9 @@ import com.nndesk.mobile.ui.session.PostCompositionFramePump
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -504,7 +506,7 @@ class RustSessionTerminalReconnectTest {
         }
     }
 
-    /** 验证旧代次迟到快照及三个异步失败回读入口在 `snapshot()` 阻塞跨代返回后都不会污染新代次。 */
+    /** 验证旧代次迟到快照与三个异步失败回读入口跨代返回时，通过确定性丢弃信号确认不污染新代次。 */
     @Test
     fun `stale generation snapshot and async failure readbacks do not pollute new generation`() {
         val scenarios = listOf("controlQueue", "retryVideoCompatibility", "launchHostMute")
@@ -513,7 +515,8 @@ class RustSessionTerminalReconnectTest {
             val listeners = CopyOnWriteArrayList<MobileSessionListener>()
             val snapshotEntered = CountDownLatch(1)
             val snapshotRelease = CountDownLatch(1)
-            val snapshotFinished = CountDownLatch(1)
+            val staleDropped = CountDownLatch(1)
+            val droppedCount = AtomicInteger(0)
 
             val adapter = RustSessionControllerAdapter(
                 runtime = null,
@@ -533,6 +536,11 @@ class RustSessionTerminalReconnectTest {
                 attachVideoSurfaceFn = { _, _, _, _ -> 1L },
                 detachVideoSurfaceFn = { _, _ -> },
                 audioPump = SessionAudioPump({ _, _, _ -> 0 }, { _, _, _ -> false }, hardware = NoOpHardware),
+                onStaleResultDropped = {
+                    if (droppedCount.incrementAndGet() >= 2) {
+                        staleDropped.countDown()
+                    }
+                },
             )
             try {
                 waitUntil { adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
@@ -541,7 +549,6 @@ class RustSessionTerminalReconnectTest {
                 firstSession.snapshotProvider = {
                     snapshotEntered.countDown()
                     snapshotRelease.await(2, TimeUnit.SECONDS)
-                    snapshotFinished.countDown()
                     sampleSnapshot(
                         MobileSessionPhase.FAILED,
                         adjustmentReasons = listOf("旧代次调整原因-$scenario"),
@@ -569,7 +576,7 @@ class RustSessionTerminalReconnectTest {
                 adapter.reconnect()
                 waitUntil { sessions.size == 2 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
 
-                // 旧代次迟到回调与阻塞中的失败快照回读先后返回，均不得污染 gen 2
+                // 旧代次迟到回调与阻塞中的失败快照回读先后返回，均必须被代次闸门原子丢弃
                 firstListener.onSessionSnapshotChanged(
                     sampleSnapshot(
                         MobileSessionPhase.STREAMING,
@@ -577,14 +584,14 @@ class RustSessionTerminalReconnectTest {
                     ),
                 )
                 snapshotRelease.countDown()
-                assertTrue("等待 $scenario 释放 snapshot() 超时", snapshotFinished.await(2, TimeUnit.SECONDS))
+                assertTrue("等待 $scenario 丢弃过期回读超时", staleDropped.await(2, TimeUnit.SECONDS))
                 when (scenario) {
                     "controlQueue" -> {
                         adapter.requestIdr()
                         waitUntil { sessions[1].idrCalls.get() == 1 }
                     }
                     "retryVideoCompatibility" -> waitUntil { !adapter.state.value.isRetryingVideoRecovery }
-                    "launchHostMute" -> Thread.sleep(80L)
+                    "launchHostMute" -> Unit
                 }
 
                 val cur = adapter.state.value
@@ -598,6 +605,121 @@ class RustSessionTerminalReconnectTest {
                 adapter.disconnect()
             }
         }
+    }
+
+    /** 验证 `startConnection()` 在 `session.snapshot()` 返回前换代时，旧句柄被回收且绝不污染新代次或抢占 Surface。 */
+    @Test
+    fun `startConnection discards stale snapshot when superseded before commit`() {
+        val sessions = CopyOnWriteArrayList<FakeCoreSession>()
+        val firstSnapshotEntered = CountDownLatch(1)
+        val firstSnapshotRelease = CountDownLatch(1)
+        val staleDropped = CountDownLatch(1)
+        val fgStates = CopyOnWriteArrayList<Boolean>()
+
+        val adapter = RustSessionControllerAdapter(
+            runtime = null,
+            connectRequest = sampleConnectRequest(),
+            initialDisplayName = "Work-PC",
+            initialDeviceId = "dev-start-race",
+            defaultLandscape = true,
+            clipboardBridge = null,
+            onForegroundStateChanged = { active, _, _ -> fgStates += active },
+            onSessionClosed = {},
+            connectSessionFn = { _, _ ->
+                val index = sessions.size
+                FakeCoreSession(handle = 600L + index + 1).apply {
+                    if (index == 0) {
+                        snapshotProvider = {
+                            firstSnapshotEntered.countDown()
+                            firstSnapshotRelease.await(2, TimeUnit.SECONDS)
+                            sampleSnapshot(
+                                MobileSessionPhase.FAILED,
+                                adjustmentReasons = listOf("首代次过期提示"),
+                                lastError = "首代次过期错误",
+                            )
+                        }
+                    }
+                }.also { sessions += it }
+            },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
+            detachVideoSurfaceFn = { _, _ -> },
+            audioPump = SessionAudioPump({ _, _, _ -> 0 }, { _, _, _ -> false }, hardware = NoOpHardware),
+            onStaleResultDropped = { staleDropped.countDown() },
+        )
+        try {
+            assertTrue(firstSnapshotEntered.await(2, TimeUnit.SECONDS))
+            sessions[0].failReconnect = true
+            adapter.reconnect()
+            waitUntil { sessions.size == 2 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            assertEquals(602L, adapter.activeNativeHandleOrNull())
+
+            firstSnapshotRelease.countDown()
+            assertTrue(staleDropped.await(2, TimeUnit.SECONDS))
+            waitUntil { sessions[0].closedCount.get() == 1 }
+            assertEquals(SessionLifecyclePhase.STREAMING, adapter.state.value.phase)
+            assertEquals(602L, adapter.activeNativeHandleOrNull())
+            assertNull(adapter.state.value.bannerMessage)
+            assertNull(adapter.state.value.errorMessage)
+            assertTrue(adapter.state.value.seenAdjustmentReasons.isEmpty())
+            assertTrue(adapter.state.value.pendingAdjustmentReasons.isEmpty())
+            assertEquals(true, fgStates.last())
+        } finally {
+            firstSnapshotRelease.countDown()
+            adapter.disconnect()
+        }
+    }
+
+    /** 验证 [GenerationStateGate] 在并发换代与关闭下原子拒绝过期代次提交。 */
+    @Test
+    fun `generation state gate atomically rejects stale commits under concurrent rollover`() {
+        val state = MutableStateFlow(RemoteSessionUiState(phase = SessionLifecyclePhase.IDLE))
+        val gate = GenerationStateGate(state)
+        val staleWrites = AtomicInteger(0)
+        val acceptedAfterRollover = AtomicBoolean(false)
+
+        val gen1 = requireNotNull(
+            gate.beginNewGeneration { it.copy(phase = SessionLifecyclePhase.STREAMING, bannerMessage = null) },
+        )
+        val workersReady = CountDownLatch(4)
+        val startRace = CountDownLatch(1)
+        val workersDone = CountDownLatch(4)
+        repeat(4) {
+            Thread {
+                workersReady.countDown()
+                startRace.await(2, TimeUnit.SECONDS)
+                repeat(200) {
+                    if (gate.updateIfLive(gen1) { cur -> cur.copy(bannerMessage = "stale") }) {
+                        staleWrites.incrementAndGet()
+                        if (gate.currentGeneration() != gen1) {
+                            acceptedAfterRollover.set(true)
+                        }
+                    }
+                }
+                workersDone.countDown()
+            }.start()
+        }
+        assertTrue(workersReady.await(2, TimeUnit.SECONDS))
+        startRace.countDown()
+        val gen2 = requireNotNull(
+            gate.beginNewGeneration {
+                it.copy(
+                    phase = SessionLifecyclePhase.STREAMING,
+                    bannerMessage = null,
+                    errorMessage = null,
+                    seenAdjustmentReasons = emptySet(),
+                    pendingAdjustmentReasons = emptyList(),
+                )
+            },
+        )
+        assertTrue(workersDone.await(2, TimeUnit.SECONDS))
+        assertTrue(gen2 > gen1)
+        assertNull("换代后绝不得被旧代次写入 stale 横幅", state.value.bannerMessage)
+
+        assertTrue(gate.close { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) })
+        assertFalse(gate.updateIfLive(gen2) { it.copy(bannerMessage = "after-close") })
+        assertNull(gate.beginNewGeneration { it })
+        assertEquals(SessionLifecyclePhase.CLOSED, state.value.phase)
+        assertNull(state.value.bannerMessage)
     }
 
     private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
