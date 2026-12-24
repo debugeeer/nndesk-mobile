@@ -81,4 +81,19 @@ public struct DeviceInfoItemUI: Identifiable, Equatable, Hashable, Sendable {
         self.directAddrs = directAddrs
         self.isLocal = isLocal
     }
+
+    /// 仅替换展示名称的不可变副本，供本机重命名成功后立即同步只读投影。
+    func replacingName(_ newName: String) -> DeviceInfoItemUI {
+        DeviceInfoItemUI(
+            endpointId: endpointId,
+            name: newName,
+            kind: kind,
+            platform: platform,
+            online: online,
+            lastSeenUnixSecs: lastSeenUnixSecs,
+            relayUrl: relayUrl,
+            directAddrs: directAddrs,
+            isLocal: isLocal
+        )
+    }
 }

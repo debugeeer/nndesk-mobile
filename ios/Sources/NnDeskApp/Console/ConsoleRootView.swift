@@ -92,14 +92,14 @@ public struct ConsoleRootView: View {
         .onChange(of: shouldEnableLanDiscovery) { _, enabled in
             consoleStore.setLanDiscoveryEnabled(enabled)
         }
-        // 开启局域网自动发现期间每 2.5 秒轻量同步一次本地发现列表，确保同网段新上线主机实时可见。
+        // 开启局域网自动发现期间每 2.5 秒异步拉取一次设备快照，确保同网段新上线主机实时可见且不阻塞主线程。
         .task(id: shouldEnableLanDiscovery) {
             guard shouldEnableLanDiscovery else { return }
-            consoleStore.refreshLocalDevicesOnly()
+            await consoleStore.refreshLocalDevicesOnly()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(2500))
                 guard !Task.isCancelled else { break }
-                consoleStore.refreshLocalDevicesOnly()
+                await consoleStore.refreshLocalDevicesOnly()
             }
         }
         // 前台活跃且已登录时每 30 秒周期刷新服务端心跳与设备列表；回到前台立即刷新一次，瞬时网络抖动静默重试。

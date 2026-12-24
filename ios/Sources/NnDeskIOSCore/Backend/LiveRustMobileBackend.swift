@@ -273,6 +273,10 @@ public final class LiveRustMobileBackend: MobileBackendProtocol, @unchecked Send
         runtime.listMoreDevices().map(LiveRustTypeMappers.toDeviceInfoItem)
     }
 
+    public func loadDeviceSnapshotAsync() async throws -> DeviceSnapshot {
+        LiveRustTypeMappers.toDeviceSnapshot(try await runtime.loadDeviceSnapshotAsync())
+    }
+
     public func parseAssistInput(_ rawText: String) -> ParsedAssistTicket {
         LiveRustTypeMappers.toParsedAssist(runtime.parseAssistInput(rawText: rawText))
     }
@@ -307,6 +311,10 @@ public final class LiveRustMobileBackend: MobileBackendProtocol, @unchecked Send
 
     public func renameDevice(deviceId: String, newName: String) async throws -> DeviceItem {
         LiveRustTypeMappers.toDeviceItem(try await runtime.renameDevice(deviceId: deviceId, newName: newName))
+    }
+
+    public func renameLocalDevice(newName: String) async throws -> String {
+        try await runtime.renameLocalDevice(newName: newName)
     }
 
     public func setDeviceFavorite(deviceId: String, favorite: Bool) async throws -> DeviceItem {

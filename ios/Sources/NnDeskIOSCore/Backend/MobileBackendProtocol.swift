@@ -235,12 +235,16 @@ public protocol MobileBackendProtocol: Sendable {
     func setLanDiscoveryEnabled(_ enabled: Bool)
     func listDevices() throws -> [DeviceItem]
     func listMoreDevices() throws -> [DeviceInfoItemUI]
+    /// 主线程外异步聚合完整设备目录快照（设备列表 + 「更多」只读投影），避免宿主线程阻塞。
+    func loadDeviceSnapshotAsync() async throws -> DeviceSnapshot
     func parseAssistInput(_ rawText: String) -> ParsedAssistTicket
     func listRecentPeers() -> [RecentPeerItem]
     func saveRecentPeer(endpointId: String, displayName: String, ticketOrId: String, os: DeviceOsKind, starred: Bool?) throws -> [RecentPeerItem]
     func removeRecentPeer(endpointId: String) throws -> [RecentPeerItem]
     func clearRecentPeers() throws
     func renameDevice(deviceId: String, newName: String) async throws -> DeviceItem
+    /// 重命名本机移动设备：已登录时严格服务端优先，返回服务端规范化后的权威名称；未登录时仅本地持久化。
+    func renameLocalDevice(newName: String) async throws -> String
     func setDeviceFavorite(deviceId: String, favorite: Bool) async throws -> DeviceItem
     func configureDeviceWol(deviceId: String, macAddress: String?, broadcastAddr: String?, port: Int?) async throws -> DeviceItem
     func wakeDevice(deviceId: String) async throws
@@ -271,6 +275,20 @@ public protocol MobileBackendProtocol: Sendable {
 }
 
 public extension MobileBackendProtocol {
+    /// 兼容旧测试桩：未实现异步快照时回退到同步列表读取；生产后端与 Mock 均显式实现异步入口。
+    func loadDeviceSnapshotAsync() async throws -> DeviceSnapshot {
+        DeviceSnapshot(devices: try listDevices(), moreDevices: try listMoreDevices())
+    }
+
+    /// 兼容旧测试桩：未实现本机重命名时返回明确不支持错误。
+    func renameLocalDevice(newName: String) async throws -> String {
+        throw NSError(
+            domain: "NnDeskIOSCore",
+            code: 501,
+            userInfo: [NSLocalizedDescriptionKey: "当前后端不支持本机设备重命名"]
+        )
+    }
+
     func listRemoteAppsV2(target: ToolLaunchTarget) async throws -> [RemoteAppItem] {
         try await listRemoteApps(target: target)
     }

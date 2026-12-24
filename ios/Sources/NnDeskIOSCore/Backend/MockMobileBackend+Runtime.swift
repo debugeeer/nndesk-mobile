@@ -209,6 +209,10 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public var probeHandler: (@Sendable (String) async throws -> ServerProbeSnapshot)?
     public var loginHandler: (@Sendable (String, String, String) async throws -> AccountSnapshot)?
     public var refreshHeartbeatHandler: (@Sendable () async throws -> [DeviceItem])?
+    public var loadDeviceSnapshotHandler: (@Sendable () async throws -> DeviceSnapshot)?
+    public var loadDeviceSnapshotFailureError: String?
+    public var renameLocalDeviceHandler: (@Sendable (String) async throws -> String)?
+    public var renameLocalDeviceFailureError: String?
     public var refreshHeartbeatFailureError: String?
     public var renameFailureError: String?
     public var favoriteFailureError: String?
@@ -216,6 +220,8 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public var deleteFailureError: String?
     public var wakeFailureError: String?
     public private(set) var refreshHeartbeatCallCount: Int = 0
+    public private(set) var loadDeviceSnapshotCallCount: Int = 0
+    public private(set) var renameLocalDeviceCallCount: Int = 0
     public private(set) var registrationInviteCodes: [String?] = []
     public private(set) var networkChangedCount: Int = 0
     public private(set) var lanDiscoveryEnabledFlag: Bool = false
@@ -280,6 +286,19 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
         }
     }
 
+    public func loadDeviceSnapshotAsync() async throws -> DeviceSnapshot {
+        lock.withLock { loadDeviceSnapshotCallCount += 1 }
+        if let handler = lock.withLock({ loadDeviceSnapshotHandler }) {
+            return try await handler()
+        }
+        if let failure = lock.withLock({ loadDeviceSnapshotFailureError }) {
+            throw Self.mockError(failure)
+        }
+        return lock.withLock {
+            DeviceSnapshot(devices: mockDevices, moreDevices: mockMoreDevices)
+        }
+    }
+
     public func parseAssistInput(_ rawText: String) -> ParsedAssistTicket { AssistTicketParser.parse(rawText) }
     public func listRecentPeers() -> [RecentPeerItem] { lock.withLock { mockRecentPeers } }
 
@@ -328,6 +347,28 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
             }
             mockDevices[idx].name = newName
             return mockDevices[idx]
+        }
+    }
+
+    public func renameLocalDevice(newName: String) async throws -> String {
+        lock.withLock { renameLocalDeviceCallCount += 1 }
+        if let handler = lock.withLock({ renameLocalDeviceHandler }) {
+            return try await handler(newName)
+        }
+        return try lock.withLock {
+            if let failure = renameLocalDeviceFailureError {
+                throw Self.mockError(failure)
+            }
+            let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw Self.mockError("本机设备名称不能为空")
+            }
+            let canonical = String(trimmed.prefix(64))
+            mockSettings.deviceName = canonical
+            for idx in mockMoreDevices.indices where mockMoreDevices[idx].isLocal {
+                mockMoreDevices[idx] = mockMoreDevices[idx].replacingName(canonical)
+            }
+            return canonical
         }
     }
 

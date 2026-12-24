@@ -214,15 +214,22 @@ extension ConsoleStore {
 
     public func syncAccountDevices() async {
         guard let backend, account.signedIn else { return }
+        let identity = AccountIdentity(account)
         isAccountBusy = true
         accountError = nil
         defer { isAccountBusy = false }
         do {
-            devices = try await backend.syncAccountDevices()
-            account = backend.accountSnapshot()
-            refreshMoreDevices()
+            _ = try await backend.syncAccountDevices()
+            guard AccountIdentity(account) == identity else { return }
+            _ = await reloadDeviceSnapshot(expectedIdentity: identity)
+            guard AccountIdentity(account) == identity else { return }
+            let latestAccount = backend.accountSnapshot()
+            if AccountIdentity(latestAccount) == identity {
+                account = latestAccount
+            }
             onToast?("已同步 \(account.syncedHostCount) 台受控电脑", .success)
         } catch {
+            if await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity) { return }
             accountError = LiveRustTypeMappers.describeError(error)
         }
     }
@@ -234,8 +241,10 @@ extension ConsoleStore {
         do {
             try await backend.logoutAccount()
             account = backend.accountSnapshot()
-            devices = (try? backend.listDevices()) ?? []
-            refreshMoreDevices(clearOnFailure: true)
+            devices = []
+            moreDevices = moreDevices.filter(\.isLocal)
+            reconcileSelectedDeviceInfo()
+            _ = await reloadDeviceSnapshot()
             passwordDraft = ""
             onToast?("已安全退出并解绑免密凭证", .info)
             return true
@@ -358,8 +367,10 @@ extension ConsoleStore {
                 mode: registrationState.matches(url) ? registrationState.mode : policy,
                 generation: generation
             )
-            devices = (try? backend.listDevices()) ?? []
-            refreshMoreDevices(clearOnFailure: true)
+            _ = await reloadDeviceSnapshot()
+            guard accountAuthGeneration == generation,
+                  registrationState.generation == generation,
+                  normalizedAccountUrl(serverUrlDraft) == url else { return false }
             passwordDraft = ""
             onToast?("登录成功，已同步 \(account.syncedHostCount) 台受控电脑", .success)
             return true

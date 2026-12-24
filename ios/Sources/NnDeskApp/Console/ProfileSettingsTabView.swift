@@ -15,6 +15,7 @@ public struct ProfileSettingsTabView: View {
 
     @State private var isRegisterMode: Bool = false
     @State private var showLogoutConfirm: Bool = false
+    @State private var showLocalRenameSheet: Bool = false
     @State private var customRelayDraft: String = ""
 
     public init(container: AppContainer) {
@@ -47,6 +48,7 @@ public struct ProfileSettingsTabView: View {
         ScrollView {
             VStack(spacing: 14) {
                 accountSyncCard
+                localDeviceNameCard
                 interactionPreferencesCard
                 ProfileDiagnosticsSectionView(
                     container: container,
@@ -87,6 +89,68 @@ public struct ProfileSettingsTabView: View {
         } message: {
             Text("退出后将立即通知服务端吊销本台 iOS 设备的同账号免密信任凭证，后续连接需重新验证。")
         }
+        .sheet(isPresented: $showLocalRenameSheet) {
+            DeviceRenameSheet(
+                title: "修改本机设备名称",
+                subtitle: "当前展示的是服务端权威名称；修改会先写回服务端，失败时保留输入并在此提示原因。",
+                initialName: store.localDeviceName,
+                confirmTitle: "保存名称"
+            ) { newName in
+                try await store.renameLocalDevice(newName: newName)
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    // MARK: - 本机设备名称
+
+    /// 设置页专用本机重命名入口；「更多」列表保持严格只读。
+    private var localDeviceNameCard: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let rowShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("本机设备名称")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(colors.foreground)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(store.localDeviceName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(colors.foreground)
+                        .lineLimit(1)
+
+                    Text("登录后以服务端权威名称为准；未登录时仅保存在本机。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(colors.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    showLocalRenameSheet = true
+                } label: {
+                    Text("修改")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(colors.accent)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(rowShape.fill(colors.surfaceSubtle))
+                        .overlay(rowShape.strokeBorder(colors.borderStrong, lineWidth: 1))
+                        .contentShape(rowShape)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("修改本机设备名称")
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(rowShape.fill(colors.surfaceSubtle))
+            .overlay(rowShape.strokeBorder(colors.border, lineWidth: 1))
+        }
+        .padding(16)
+        .background(cardShape.fill(colors.surface))
+        .overlay(cardShape.strokeBorder(colors.border, lineWidth: 1))
     }
 
     // MARK: - 1. 自建服务器与账号同步卡

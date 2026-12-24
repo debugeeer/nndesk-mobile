@@ -122,6 +122,14 @@ enum LiveRustTypeMappers {
         )
     }
 
+    /// 将 UniFFI 设备快照 DTO 无损转换为应用层模型，保证设备与「更多」投影来自同一时刻。
+    static func toDeviceSnapshot(_ dto: MobileDeviceSnapshotDto) -> DeviceSnapshot {
+        DeviceSnapshot(
+            devices: dto.devices.map(toDeviceItem),
+            moreDevices: dto.moreDevices.map(toDeviceInfoItem)
+        )
+    }
+
     static func toParsedAssist(_ p: MobileParsedAssistInput) -> ParsedAssistTicket {
         ParsedAssistTicket(
             valid: p.valid,
