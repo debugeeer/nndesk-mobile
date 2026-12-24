@@ -76,6 +76,7 @@ class SessionAudioPump(
     private val lock = Any()
     private var ownerGeneration: Long = 0L
     private var retiredThroughGeneration: Long = 0L
+    private var permanentlyClosed: Boolean = false
     private var playback: Worker? = null
     private var mic: Worker? = null
 
@@ -88,24 +89,26 @@ class SessionAudioPump(
     /**
      * 按会话句柄与静音状态启停 48kHz 双声道低延迟音频播放线程。
      *
-     * 约束：同句柄重复调用幂等；句柄变化时安全重启到新句柄（先 join 旧线程释放 `AudioTrack`）。
+     * 约束：同句柄重复调用幂等；句柄变化时安全重启到新句柄（先 join 旧线程释放 `AudioTrack`）；永久关闭后直接忽略。
      */
     fun setPlaybackActive(sessionHandle: Long, active: Boolean) = synchronized(lock) {
+        if (permanentlyClosed) return@synchronized
         setPlaybackActiveLocked(sessionHandle, active, ownerGeneration)
     }
 
     /**
      * 按会话句柄与权限状态启停 48kHz 单声道 10ms（480 样本）麦克风采集上行线程。
      *
-     * 约束：快速开关时必须等待旧 `AudioRecord` 真正 `release()` 后才创建新实例，避免硬件被占用而初始化失败/崩溃。
+     * 约束：快速开关时必须等待旧 `AudioRecord` 真正 `release()` 后才创建新实例；永久关闭后直接忽略。
      */
     fun setMicCaptureActive(sessionHandle: Long, active: Boolean) = synchronized(lock) {
+        if (permanentlyClosed) return@synchronized
         setMicCaptureActiveLocked(sessionHandle, active, ownerGeneration)
     }
 
     /**
-     * 按连接代次原子更新播放与麦克风线程归属：若 [gen] 已被回收水位（[retiredThroughGeneration]）
-     * 或当前 [ownerGeneration] 覆盖则直接忽略，防止抢占后迟到的旧代次重新拉起音频线程。
+     * 按连接代次原子更新播放与麦克风线程归属：若泵已永久关闭，或 [gen] 已被回收水位
+     * （[retiredThroughGeneration]）/ 当前 [ownerGeneration] 覆盖则直接忽略，防止迟到的旧代次拉起音频线程。
      */
     fun updateForGeneration(
         gen: Long,
@@ -113,7 +116,7 @@ class SessionAudioPump(
         playbackActive: Boolean,
         micActive: Boolean,
     ) = synchronized(lock) {
-        if (gen <= retiredThroughGeneration || gen < ownerGeneration) return@synchronized
+        if (permanentlyClosed || gen <= retiredThroughGeneration || gen < ownerGeneration) return@synchronized
         ownerGeneration = gen
         setPlaybackActiveLocked(sessionHandle, playbackActive, gen)
         setMicCaptureActiveLocked(sessionHandle, micActive, gen)
@@ -143,6 +146,7 @@ class SessionAudioPump(
     }
 
     private fun setPlaybackActiveLocked(sessionHandle: Long, active: Boolean, generation: Long) {
+        if (permanentlyClosed) return
         val cur = playback
         if (!active || sessionHandle == 0L) {
             if (stopWorker(cur)) playback = null
@@ -154,6 +158,7 @@ class SessionAudioPump(
     }
 
     private fun setMicCaptureActiveLocked(sessionHandle: Long, active: Boolean, generation: Long) {
+        if (permanentlyClosed) return
         val cur = mic
         if (!active || sessionHandle == 0L) {
             if (stopWorker(cur)) mic = null
@@ -165,11 +170,21 @@ class SessionAudioPump(
     }
 
     /**
-     * 会话断开或句柄回收前同步停止播放与麦克风线程，并等待其释放全部底层硬件资源。
+     * 会话断开或句柄回收前同步停止播放与麦克风线程，并等待其释放全部底层硬件资源（保持可复用语义）。
      *
      * 约束：调用方随后可安全 `close()` Rust 句柄——返回时已无线程再通过 JNI 访问该句柄（有界等待防止 ANR）。
      */
     fun shutdown() = synchronized(lock) {
+        if (stopWorker(playback)) playback = null
+        if (stopWorker(mic)) mic = null
+    }
+
+    /**
+     * 永久关闭音频泵：同一临界区内先置 `permanentlyClosed = true` 再停清播放与麦克风线程，
+     * 即使此前从未调用过 [updateForGeneration]，也能彻底阻断迟到调用在 `disconnect()` 后拉起新线程。
+     */
+    fun shutdownPermanently() = synchronized(lock) {
+        permanentlyClosed = true
         if (stopWorker(playback)) playback = null
         if (stopWorker(mic)) mic = null
     }

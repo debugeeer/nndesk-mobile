@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -784,10 +785,12 @@ class RustSessionTerminalReconnectTest {
         assertEquals(41L, detached.attachedGeneration)
         assertNull(slot.takeSessionWithAttachment())
 
-        // 无活跃会话时预先缓存 Surface，disconnect 语义（clearPending = true）仍必须清空避免泄漏引用。
+        // 无活跃会话时预先缓存 Surface，永久关闭槽位（closeAndTakeSession）后不得再缓存或绑定新 Surface（N2）。
         slot.attach(surface, 1920, 1080)
-        assertNull(slot.takeSessionWithAttachment(clearPending = true))
-        assertFalse(slot.bindPendingIfPresent(888L))
+        assertNull(slot.closeAndTakeSession())
+        assertFalse(slot.attach(surface, 1920, 1080))
+        slot.setSession(slotSession, generation = 8L)
+        assertFalse(slot.bindPendingIfPresent(slotSession, 8L, 888L))
 
         // 未挂载任何 Surface 的会话在换代回收与 disconnect() 时不得传 surface_generation=0 触发无条件解绑。
         val noSurfaceDetaches = CopyOnWriteArrayList<Pair<Long, Long>>()
@@ -919,9 +922,77 @@ class RustSessionTerminalReconnectTest {
             } finally {
                 racePump.shutdown()
             }
+
+            // 4. 永久关闭（R4-1）：已启动与未启动过的泵在 shutdownPermanently() 后均拒绝任何迟到或更高代次重启
+            val closedAfterStart = SessionAudioPump(
+                pullPlaybackPcm16 = { _, _, _ -> 0 },
+                pushMicPcm16 = { _, _, _ -> false },
+                hardware = BlockingFakeHardware,
+            )
+            closedAfterStart.updateForGeneration(gen = 1L, sessionHandle = 1001L, playbackActive = true, micActive = true)
+            closedAfterStart.shutdownPermanently()
+            closedAfterStart.updateForGeneration(gen = 1L, sessionHandle = 1001L, playbackActive = true, micActive = true)
+            closedAfterStart.updateForGeneration(gen = 9L, sessionHandle = 9009L, playbackActive = true, micActive = true)
+            closedAfterStart.setPlaybackActive(9009L, true)
+            closedAfterStart.setMicCaptureActive(9009L, true)
+            assertEquals(0L, closedAfterStart.playbackHandle)
+            assertEquals(0L, closedAfterStart.micHandle)
+
+            val closedBeforeStart = SessionAudioPump(
+                pullPlaybackPcm16 = { _, _, _ -> 0 },
+                pushMicPcm16 = { _, _, _ -> false },
+                hardware = BlockingFakeHardware,
+            )
+            closedBeforeStart.shutdownPermanently()
+            closedBeforeStart.updateForGeneration(gen = 1L, sessionHandle = 1001L, playbackActive = true, micActive = true)
+            assertEquals(0L, closedBeforeStart.playbackHandle)
+            assertEquals(0L, closedBeforeStart.micHandle)
         } finally {
             pump.shutdown()
         }
+    }
+
+    /** 验证迟到 `bindPendingIfPresent` 不得覆盖新代次绑定记录（R4-2），且未挂载时 `detach()` 零 JNI 调用（N1）。 */
+    @Test
+    fun `surface slot rejects stale pending bind and ignores detach without attached generation`() {
+        val surface = mock(Surface::class.java)
+        `when`(surface.isValid).thenReturn(true)
+        val g1 = mock(MobileRemoteSessionInterface::class.java)
+        val g2 = mock(MobileRemoteSessionInterface::class.java)
+        `when`(g1.nativeHandle()).thenReturn(1001L)
+        `when`(g2.nativeHandle()).thenReturn(2002L)
+        val attachCalls = CopyOnWriteArrayList<Long>()
+        val detachCalls = CopyOnWriteArrayList<Pair<Long, Long>>()
+        var nextGen = 60L
+        val slot = SessionSurfaceSlot(
+            attachVideoSurfaceFn = { handle, _, _, _ ->
+                attachCalls += handle
+                ++nextGen
+            },
+            detachVideoSurfaceFn = { handle, gen -> detachCalls += handle to gen },
+            captureSurfaceReleaseWatermarkFn = { _, _ -> 1L },
+            commitSurfacePresentationFn = { _, _, _ -> true },
+        )
+
+        // N1：会话存在但未挂载任何 Surface 时，无参 detach() 不得回退调用 detach(handle, 0L)
+        slot.setSession(g1, generation = 1L)
+        slot.detach()
+        assertTrue(detachCalls.isEmpty())
+
+        // R4-2：G1 预挂载后被 G2 接管并完成挂载，G1 迟到 bindPendingIfPresent 必须被拒且不破坏 G2 记录
+        assertTrue(slot.attach(surface, 1920, 1080))
+        assertNotNull(slot.takeSessionWithAttachment())
+        slot.setSession(g2, generation = 2L)
+        assertTrue(slot.bindPendingIfPresent(g2, 2L, 2002L))
+        val g2AttachCount = attachCalls.size
+        assertFalse(slot.bindPendingIfPresent(g1, 1L, 1001L))
+        assertEquals(g2AttachCount, attachCalls.size)
+        assertFalse(attachCalls.drop(1).contains(1001L))
+        val detachedG2 = requireNotNull(slot.takeSessionWithAttachment())
+        assertEquals(g2, detachedG2.session)
+        assertEquals(2L, detachedG2.sessionGeneration)
+        assertEquals(2002L, detachedG2.attachedHandle)
+        assertEquals(62L, detachedG2.attachedGeneration)
     }
 
     /** 保持音频工作线程存活直至收到释放/中断的可控假硬件，用于确定性校验音频泵归属隔离。 */

@@ -336,7 +336,7 @@ internal class RustSessionControllerAdapter(
                     return@onSuccess
                 }
                 val handle = runCatching { session.nativeHandle() }.getOrDefault(0L)
-                if (stateGate.isLive(gen) && surfaceSlot.bindPendingIfPresent(handle)) requestIdr()
+                if (stateGate.isLive(gen) && surfaceSlot.bindPendingIfPresent(session, gen, handle)) requestIdr()
                 syncAudioAndForegroundService(handle, gen)
                 if (stateGate.isLive(gen)) {
                     pendingInitialLaunchApp.getAndSet(null)?.let { launchAppOn(session, gen, it, "已为您拉起「${it.name}」") }
@@ -688,7 +688,7 @@ internal class RustSessionControllerAdapter(
         }
     }
 
-    /** 原子关闭会话、递增代次、摘除旧任务与句柄并清空缓存 `Surface`，锁外同步停音频与按正代次解绑 Surface。 */
+    /** 原子关闭会话、递增代次、摘除旧任务与句柄并永久关闭槽位与音频泵，锁外同步按正代次解绑 Surface。 */
     override fun disconnect() {
         var oldConnectJob: Job? = null
         var detached: DetachedSession? = null
@@ -696,7 +696,7 @@ internal class RustSessionControllerAdapter(
             onClosedLocked = {
                 oldConnectJob = connectJob
                 connectJob = null
-                detached = surfaceSlot.takeSessionWithAttachment(clearPending = true)
+                detached = surfaceSlot.closeAndTakeSession()
             },
             closeTransform = { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) },
         )
@@ -704,7 +704,7 @@ internal class RustSessionControllerAdapter(
         oldConnectJob?.cancel()
         timerJob?.cancel()
         controlQueue.close()
-        audioPump.shutdown()
+        audioPump.shutdownPermanently()
         val captured = detached
         if (captured != null && captured.attachedHandle != 0L && captured.attachedGeneration > 0L) {
             runCatching { detachVideoSurfaceFn(captured.attachedHandle, captured.attachedGeneration) }
