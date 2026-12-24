@@ -220,6 +220,7 @@ extension ConsoleStore {
         do {
             devices = try await backend.syncAccountDevices()
             account = backend.accountSnapshot()
+            refreshMoreDevices()
             onToast?("已同步 \(account.syncedHostCount) 台受控电脑", .success)
         } catch {
             accountError = LiveRustTypeMappers.describeError(error)
@@ -234,6 +235,7 @@ extension ConsoleStore {
             try await backend.logoutAccount()
             account = backend.accountSnapshot()
             devices = (try? backend.listDevices()) ?? []
+            refreshMoreDevices(clearOnFailure: true)
             passwordDraft = ""
             onToast?("已安全退出并解绑免密凭证", .info)
             return true
@@ -357,6 +359,7 @@ extension ConsoleStore {
                 generation: generation
             )
             devices = (try? backend.listDevices()) ?? []
+            refreshMoreDevices(clearOnFailure: true)
             passwordDraft = ""
             onToast?("登录成功，已同步 \(account.syncedHostCount) 台受控电脑", .success)
             return true

@@ -234,6 +234,7 @@ public protocol MobileBackendProtocol: Sendable {
     func notifyNetworkChanged()
     func setLanDiscoveryEnabled(_ enabled: Bool)
     func listDevices() throws -> [DeviceItem]
+    func listMoreDevices() throws -> [DeviceInfoItemUI]
     func parseAssistInput(_ rawText: String) -> ParsedAssistTicket
     func listRecentPeers() -> [RecentPeerItem]
     func saveRecentPeer(endpointId: String, displayName: String, ticketOrId: String, os: DeviceOsKind, starred: Bool?) throws -> [RecentPeerItem]
@@ -249,6 +250,7 @@ public protocol MobileBackendProtocol: Sendable {
     func registerAccount(serverUrl: String, username: String, password: String, inviteCode: String?) async throws -> AccountSnapshot
     func logoutAccount() async throws
     func syncAccountDevices() async throws -> [DeviceItem]
+    func refreshAccountHeartbeatAndDevices() async throws -> [DeviceItem]
     func accountSnapshot() -> AccountSnapshot
     func loadSettings() -> AppPreferences
     func saveSettings(_ settings: AppPreferences) throws -> AppPreferences

@@ -68,6 +68,31 @@ enum LiveRustTypeMappers {
         }
     }
 
+    static func toDeviceInfoKind(_ kind: MobileDeviceInfoKind) -> DeviceInfoKindUI {
+        switch kind {
+        case .localHost: .localHost
+        case .localController: .localController
+        case .mobileController: .mobileController
+        case .desktopController: .desktopController
+        case .browserController: .browserController
+        case .unknownController: .unknownController
+        }
+    }
+
+    static func toDeviceInfoItem(_ item: MobileDeviceInfoItem) -> DeviceInfoItemUI {
+        DeviceInfoItemUI(
+            endpointId: item.endpointId,
+            name: item.name,
+            kind: toDeviceInfoKind(item.kind),
+            platform: item.platform,
+            online: item.online,
+            lastSeenUnixSecs: item.lastSeenUnixSecs,
+            relayUrl: item.relayUrl,
+            directAddrs: item.directAddrs,
+            isLocal: item.isLocal
+        )
+    }
+
     static func toDiscoveryOrigin(_ src: MobileDiscoverySource) -> DeviceDiscoveryOrigin {
         switch src {
         case .saved: .saved

@@ -7,9 +7,11 @@ import SwiftUI
 @MainActor
 public struct DevicesTabView: View {
     @Environment(\.nnDeskColors) private var colors
+    @Environment(\.nnDeskMetrics) private var metrics
     @Environment(\.nnDeskMotion) private var motion
 
     @Bindable private var container: AppContainer
+    @State private var isMoreDevicesExpanded: Bool = false
 
     public init(container: AppContainer) {
         self.container = container
@@ -57,12 +59,151 @@ public struct DevicesTabView: View {
                             .padding(.top, 4)
                     }
                 }
+
+                // 无论是否存在远端受控电脑，「更多」只读设备信息区块始终渲染（至少包含本机）。
+                moreDevicesSection
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
         }
         .refreshable {
             await store.refreshDevices()
+        }
+        .sheet(
+            item: Binding(
+                get: { store.selectedDeviceInfo },
+                set: { store.selectedDeviceInfo = $0 }
+            )
+        ) { item in
+            DeviceInfoSheet(item: item, onDismiss: { store.selectedDeviceInfo = nil })
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    // MARK: - 「更多」只读设备信息区块
+
+    private var moreDevicesSection: some View {
+        let cardShape = RoundedRectangle(cornerRadius: CGFloat(metrics.radiusCard), style: .continuous)
+
+        return DisclosureGroup(isExpanded: $isMoreDevicesExpanded) {
+            VStack(spacing: 0) {
+                if store.moreDevices.isEmpty {
+                    Text("暂无更多设备信息")
+                        .font(.system(size: CGFloat(metrics.fontSm)))
+                        .foregroundStyle(colors.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, CGFloat(metrics.md))
+                } else {
+                    ForEach(Array(store.moreDevices.enumerated()), id: \.element.id) { index, item in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(colors.border)
+                                .frame(height: CGFloat(metrics.hairline))
+                        }
+                        moreDeviceRow(item: item)
+                    }
+                }
+            }
+            .padding(.top, CGFloat(metrics.sm))
+        } label: {
+            HStack(spacing: CGFloat(metrics.sm)) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(colors.muted)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("更多")
+                        .font(.system(size: CGFloat(metrics.fontHeading), weight: .semibold))
+                        .foregroundStyle(colors.foreground)
+
+                    Text("本机与主控端只读状态信息")
+                        .font(.system(size: CGFloat(metrics.fontXs)))
+                        .foregroundStyle(colors.muted)
+                }
+
+                Spacer()
+            }
+            .frame(minHeight: CGFloat(metrics.minTouchTarget))
+            .contentShape(Rectangle())
+        }
+        .tint(colors.accent)
+        .animation(motion.transitionAnimation, value: isMoreDevicesExpanded)
+        .padding(.horizontal, CGFloat(metrics.lg))
+        .padding(.vertical, CGFloat(metrics.md))
+        .background(cardShape.fill(colors.surface))
+        .overlay(cardShape.strokeBorder(colors.border, lineWidth: CGFloat(metrics.hairline)))
+    }
+
+    private func moreDeviceRow(item: DeviceInfoItemUI) -> some View {
+        let iconShape = RoundedRectangle(cornerRadius: CGFloat(metrics.radiusCtrl), style: .continuous)
+
+        return Button {
+            store.selectedDeviceInfo = item
+        } label: {
+            HStack(spacing: CGFloat(metrics.md)) {
+                Circle()
+                    .fill(statusDotColor(for: item))
+                    .frame(width: 8, height: 8)
+
+                ZStack {
+                    iconShape.fill(colors.surfaceSubtle)
+                    Image(systemName: item.platformSystemImageName)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(item.online == true ? colors.accent : colors.muted)
+                }
+                .frame(width: 34, height: 34)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.name)
+                            .font(.system(size: CGFloat(metrics.fontBody), weight: .semibold))
+                            .foregroundStyle(colors.foreground)
+                            .lineLimit(1)
+
+                        if item.isLocal {
+                            Text("本机")
+                                .font(.system(size: CGFloat(metrics.fontMicro), weight: .medium))
+                                .foregroundStyle(colors.muted)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(colors.surfaceSubtle)
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(colors.border, lineWidth: CGFloat(metrics.hairline))
+                                )
+                        }
+                    }
+
+                    Text("\(item.platformLabel) · \(item.kindLabel)")
+                        .font(.system(size: CGFloat(metrics.fontXs)))
+                        .foregroundStyle(colors.muted)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.muted)
+            }
+            .frame(minHeight: CGFloat(metrics.minTouchTarget))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(item.name)，\(item.platformLabel)，\(item.kindLabel)")
+    }
+
+    private func statusDotColor(for item: DeviceInfoItemUI) -> Color {
+        switch item.online {
+        case .some(true):
+            colors.successDot
+        case .some(false):
+            colors.osOffline
+        case .none:
+            colors.subtle
         }
     }
 

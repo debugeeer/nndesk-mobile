@@ -269,6 +269,10 @@ public final class LiveRustMobileBackend: MobileBackendProtocol, @unchecked Send
         try runtime.listDevices().map(LiveRustTypeMappers.toDeviceItem)
     }
 
+    public func listMoreDevices() throws -> [DeviceInfoItemUI] {
+        runtime.listMoreDevices().map(LiveRustTypeMappers.toDeviceInfoItem)
+    }
+
     public func parseAssistInput(_ rawText: String) -> ParsedAssistTicket {
         LiveRustTypeMappers.toParsedAssist(runtime.parseAssistInput(rawText: rawText))
     }
@@ -355,6 +359,10 @@ public final class LiveRustMobileBackend: MobileBackendProtocol, @unchecked Send
 
     public func syncAccountDevices() async throws -> [DeviceItem] {
         try await runtime.syncAccountDevices().map(LiveRustTypeMappers.toDeviceItem)
+    }
+
+    public func refreshAccountHeartbeatAndDevices() async throws -> [DeviceItem] {
+        try await runtime.refreshAccountHeartbeatAndDevices().map(LiveRustTypeMappers.toDeviceItem)
     }
 
     public func accountSnapshot() -> AccountSnapshot {

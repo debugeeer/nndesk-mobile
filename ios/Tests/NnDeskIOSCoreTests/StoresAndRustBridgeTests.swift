@@ -167,6 +167,18 @@ final class StoresAndRustBridgeTests: XCTestCase {
         let endpoint1 = backend.localEndpointId()
         XCTAssertGreaterThanOrEqual(endpoint1.count, 32)
 
+        // 无远端主机时「更多」只读投影也必须包含本机手机主控端，且平台标识为 iOS。
+        let moreDevices = try backend.listMoreDevices()
+        XCTAssertEqual(moreDevices.count, 1)
+        let localInfo = try XCTUnwrap(moreDevices.first)
+        XCTAssertTrue(localInfo.isLocal)
+        XCTAssertEqual(localInfo.kind, .localController)
+        XCTAssertEqual(localInfo.kindLabel, "本机主控端")
+        XCTAssertEqual(localInfo.platform, "ios")
+        XCTAssertEqual(localInfo.platformLabel, "iOS")
+        XCTAssertEqual(localInfo.endpointId, endpoint1)
+        XCTAssertEqual(localInfo.online, true)
+
         // 空设备名在 iOS 运行时自动归一为 "nnDesk iOS"
         let initialPrefs = backend.loadSettings()
         XCTAssertEqual(initialPrefs.deviceName, "nnDesk iOS")

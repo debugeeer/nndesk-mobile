@@ -20,8 +20,13 @@ public final class ConsoleStore {
             }
         }
     }
+    /// 「更多」只读设备信息列表（本机固定居首，不含任何可连接/可修改标识）。
+    public internal(set) var moreDevices: [DeviceInfoItemUI] = []
+    /// 当前打开的只读设备信息弹窗条目；条目在同步/登出/切账号后消失时自动清空以关闭弹窗。
+    public var selectedDeviceInfo: DeviceInfoItemUI?
     public internal(set) var isRefreshing: Bool = false
     public internal(set) var lanDiscoveryEnabled: Bool = false
+    @ObservationIgnored private var isHeartbeatRefreshing: Bool = false
     public internal(set) var deviceAppsMap: [String: DeviceAppsState] = [:]
     @ObservationIgnored private var catalogRequests: [String: UUID] = [:]
 
@@ -37,8 +42,12 @@ public final class ConsoleStore {
     public var deviceAuthorization = DeviceAuthorization()
     public internal(set) var account: AccountSnapshot = AccountSnapshot() {
         didSet {
-            if oldValue.signedIn != account.signedIn || oldValue.username != account.username || oldValue.serverUrl != account.serverUrl {
+            let previousIdentity = AccountIdentity(oldValue)
+            let nextIdentity = AccountIdentity(account)
+            if previousIdentity != nextIdentity {
                 deviceAuthorization = DeviceAuthorization()
+                // 登出或切换账号后立即重取只读投影，并清除已失效的远端主控条目与弹窗选中项。
+                refreshMoreDevices(clearOnFailure: true)
             }
         }
     }
@@ -128,6 +137,7 @@ public final class ConsoleStore {
         }
         self.recentPeers = backend.listRecentPeers()
         self.devices = (try? backend.listDevices()) ?? []
+        self.refreshMoreDevices(clearOnFailure: true)
         // 持久数据存放至 Application Support（而非 Library/Caches），避免系统低存储清理时丢失用户自定义快速启动列表。
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             let nndeskDir = appSupport.appendingPathComponent("nnDesk", isDirectory: true)
@@ -161,6 +171,7 @@ public final class ConsoleStore {
         if let user = account.username, usernameDraft.isEmpty {
             usernameDraft = user
         }
+        refreshMoreDevices()
     }
 
     /// 轻量刷新本地设备簿与局域网 mDNS 实时发现缓存（不发起远端 HTTP 同步、不触发顶部刷新指示器）。
@@ -170,6 +181,7 @@ public final class ConsoleStore {
             devices = local
         }
         account = backend.accountSnapshot()
+        refreshMoreDevices()
     }
 
     public func refreshDevices() async {
@@ -181,6 +193,7 @@ public final class ConsoleStore {
             if let synced = try? await backend.syncAccountDevices() {
                 devices = synced
                 account = backend.accountSnapshot()
+                refreshMoreDevices()
                 return
             }
         }
@@ -188,6 +201,63 @@ public final class ConsoleStore {
             devices = local
         }
         account = backend.accountSnapshot()
+        refreshMoreDevices()
+    }
+
+    /// 刷新「更多」只读设备投影；账号切换/登出时失败也剔除旧账号远端条目，避免残留他人设备。
+    public func refreshMoreDevices() {
+        refreshMoreDevices(clearOnFailure: false)
+    }
+
+    func refreshMoreDevices(clearOnFailure: Bool) {
+        guard let backend else {
+            if clearOnFailure {
+                moreDevices = []
+                reconcileSelectedDeviceInfo()
+            }
+            return
+        }
+        do {
+            moreDevices = try backend.listMoreDevices()
+        } catch {
+            if clearOnFailure {
+                moreDevices = moreDevices.filter(\.isLocal)
+            }
+        }
+        reconcileSelectedDeviceInfo()
+    }
+
+    /// 选中的只读条目被刷新删除或更新时同步关闭/替换，确保弹窗不展示过期或已登出的设备信息。
+    private func reconcileSelectedDeviceInfo() {
+        guard let selected = selectedDeviceInfo else { return }
+        guard let updated = moreDevices.first(where: {
+            $0.endpointId == selected.endpointId && $0.kind == selected.kind && $0.isLocal == selected.isLocal
+        }) else {
+            selectedDeviceInfo = nil
+            return
+        }
+        if updated != selected {
+            selectedDeviceInfo = updated
+        }
+    }
+
+    /// 前台周期心跳与设备同步：静默处理后台瞬时网络抖动，并用账号身份校验拦截登出/切账号后的迟到响应。
+    public func refreshAccountHeartbeatAndDevices(silent: Bool = true) async {
+        guard let backend, account.signedIn, !isRefreshing, !isHeartbeatRefreshing else { return }
+        let identity = AccountIdentity(account)
+        isHeartbeatRefreshing = true
+        defer { isHeartbeatRefreshing = false }
+        do {
+            let synced = try await backend.refreshAccountHeartbeatAndDevices()
+            guard account.signedIn, AccountIdentity(account) == identity else { return }
+            devices = synced
+            let latestAccount = backend.accountSnapshot()
+            account = latestAccount
+            refreshMoreDevices(clearOnFailure: !latestAccount.signedIn)
+        } catch {
+            guard !silent, account.signedIn, AccountIdentity(account) == identity else { return }
+            accountError = LiveRustTypeMappers.describeError(error)
+        }
     }
 
     public func setLanDiscoveryEnabled(_ enabled: Bool) {
@@ -220,13 +290,17 @@ public final class ConsoleStore {
         }
     }
 
-    public func toggleFavorite(deviceId: String) async {
-        guard let backend, let target = device(byId: deviceId) else { return }
+    @discardableResult
+    public func toggleFavorite(deviceId: String) async -> Bool {
+        guard let backend, let target = device(byId: deviceId) else { return false }
         do {
             let updated = try await backend.setDeviceFavorite(deviceId: deviceId, favorite: !target.favorite)
+            // 仅在后端服务端优先写回成功后提交新状态；失败时绝不做乐观翻转。
             devices = (try? backend.listDevices()) ?? devices.map { $0.deviceId == deviceId ? updated : $0 }
+            return true
         } catch {
             onToast?(LiveRustTypeMappers.describeError(error), .error)
+            return false
         }
     }
 
@@ -421,6 +495,18 @@ public final class ConsoleStore {
     func replaceDeviceInList(_ updated: DeviceItem) {
         if let idx = devices.firstIndex(where: { $0.deviceId == updated.deviceId }) {
             devices[idx] = updated
+        }
+    }
+
+    private struct AccountIdentity: Equatable {
+        let signedIn: Bool
+        let username: String?
+        let serverUrl: String
+
+        init(_ account: AccountSnapshot) {
+            self.signedIn = account.signedIn
+            self.username = account.username
+            self.serverUrl = account.serverUrl
         }
     }
 

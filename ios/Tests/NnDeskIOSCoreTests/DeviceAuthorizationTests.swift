@@ -71,6 +71,47 @@ final class DeviceAuthorizationTests: XCTestCase {
         XCTAssertEqual(cache.credential(for: peer, activeSession: false), "")
     }
 
+    /// 同账号免密只取决于内核签发的 `sameAccountTrusted`，不能由发现来源等旁路推断。
+    func testSameAccountTrustDecoupledFromDiscoveryProvenance() {
+        var cache = DeviceAuthorization()
+        let savedUntrusted = DeviceItem(
+            deviceId: "desk-saved",
+            name: "Desk",
+            endpointId: "ep-saved",
+            shortEndpointId: "ep-saved",
+            discoverySource: .saved,
+            sameAccountTrusted: false
+        )
+        cache.remember("secret", for: savedUntrusted)
+        XCTAssertFalse(savedUntrusted.isSameAccountTrusted)
+        XCTAssertEqual(cache.credential(for: savedUntrusted, activeSession: false), "secret")
+        XCTAssertEqual(
+            ConnectionAuthKind.resolve(
+                sameAccountTrusted: savedUntrusted.isSameAccountTrusted,
+                rawCredential: "123456"
+            ).kind,
+            .temporaryPin
+        )
+
+        let lanTrusted = DeviceItem(
+            deviceId: "desk-lan",
+            name: "Desk",
+            endpointId: "ep-lan",
+            shortEndpointId: "ep-lan",
+            discoverySource: .lanMdns,
+            sameAccountTrusted: true
+        )
+        XCTAssertTrue(lanTrusted.isSameAccountTrusted)
+        XCTAssertEqual(cache.credential(for: lanTrusted, activeSession: false), "")
+        XCTAssertEqual(
+            ConnectionAuthKind.resolve(
+                sameAccountTrusted: lanTrusted.isSameAccountTrusted,
+                rawCredential: "123456"
+            ).kind,
+            .trustedPeer
+        )
+    }
+
     /// 失败等待手动操作，重连在旧请求结束后允许刷新一次。
     func testCatalogRefreshAfterReconnectOrFailure() {
         XCTAssertTrue(DeviceAppsState().needsAutomaticRefresh(reconnected: false))

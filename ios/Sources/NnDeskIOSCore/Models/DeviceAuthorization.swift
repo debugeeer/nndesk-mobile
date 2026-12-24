@@ -24,7 +24,7 @@ public struct DeviceAuthorization: Sendable {
 
     /// 信任与本机会话优先于密码，这两条路径都不应向后端发送多余凭据。
     public func credential(for device: DeviceItem, activeSession: Bool) -> String? {
-        if device.sameAccountTrusted || activeSession { return "" }
+        if device.isSameAccountTrusted || activeSession { return "" }
         return credentials[DeviceCredentialKey(device)]
     }
 
@@ -81,6 +81,9 @@ public struct DeviceAuthorization: Sendable {
 }
 
 public extension DeviceItem {
+    /// 同账号免密授权只取决于内核签发的 `sameAccountTrusted`，不得由发现来源等旁路推断。
+    var isSameAccountTrusted: Bool { sameAccountTrusted }
+
     /// 当前设备的活跃链路能够独立证明可达，覆盖发现心跳延迟。
     func reachable(activeSession: Bool) -> Bool { status.isOnline || activeSession }
 }
