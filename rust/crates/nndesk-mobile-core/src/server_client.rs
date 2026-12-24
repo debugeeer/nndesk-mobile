@@ -118,19 +118,26 @@ pub struct ServerDeviceDto {
     #[serde(default)]
     pub role: Option<String>,
     pub favorite: bool,
+    #[serde(default)]
     pub wol_mac: Option<String>,
+    #[serde(default)]
     pub wol_broadcast: Option<String>,
+    #[serde(default)]
+    pub wol_port: Option<u16>,
     pub relay_url: Option<String>,
     #[serde(default)]
     pub direct_addrs: Vec<String>,
     pub last_seen_at: String,
     pub online: bool,
+    #[serde(default)]
+    pub host_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub client_kind: Option<String>,
 }
 
 /// `GET /api/v1/devices` 响应外层信封。
 #[derive(Clone, Debug, Deserialize)]
 pub struct ServerDevicesEnvelope {
-    #[serde(default)]
     pub devices: Vec<ServerDeviceDto>,
     #[serde(default)]
     pub controller_endpoint_ids: Vec<String>,
@@ -146,6 +153,23 @@ pub struct RegisterControllerRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_kind: Option<String>,
+}
+
+/// 移动端主机字段写回请求；内层 `Option` 将 WoL 的省略、清空与设置三态编码为 JSON。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PatchMobileDeviceRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wol_mac: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wol_broadcast: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wol_port: Option<Option<u16>>,
 }
 
 /// 移动端注册为主控节点的结果：区分新版服务端成功绑定与旧版服务端 400/422 优雅降级。
@@ -327,19 +351,59 @@ impl MobileServerClient {
         let base = Self::normalize_base_url(server_url)?;
         self.send_json::<(), _>(
             Method::GET,
-            &format!("{base}/api/v1/devices"),
+            &format!("{base}/api/v1/devices?include_controllers=true"),
             Some(token),
             None,
         )
         .await
     }
 
-    /// 退出账号时调用 `DELETE /api/v1/devices/{endpoint_id}` 立即解绑本移动主控端（忽略 404 幂等成功）。
-    pub async fn delete_device(
+    /// 将名称、收藏或 WoL 字段写回当前账号下的设备。
+    pub async fn patch_device(
         &self,
         server_url: &str,
         token: &str,
         endpoint_id: &str,
+        req: &PatchMobileDeviceRequest,
+    ) -> Result<ServerDeviceDto, MobileError> {
+        let base = Self::normalize_base_url(server_url)?;
+        self.send_json(
+            Method::PATCH,
+            &format!("{base}/api/v1/devices/{endpoint_id}"),
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    /// 退出时解绑本移动主控端；404 表示早已解绑，按幂等成功处理。
+    pub async fn delete_device_idempotent(
+        &self,
+        server_url: &str,
+        token: &str,
+        endpoint_id: &str,
+    ) -> Result<(), MobileError> {
+        self.delete_device_request(server_url, token, endpoint_id, true)
+            .await
+    }
+
+    /// 显式删除账号主机；包括 404 在内的所有非 2xx 都返回对应服务端错误。
+    pub async fn delete_host_device(
+        &self,
+        server_url: &str,
+        token: &str,
+        endpoint_id: &str,
+    ) -> Result<(), MobileError> {
+        self.delete_device_request(server_url, token, endpoint_id, false)
+            .await
+    }
+
+    async fn delete_device_request(
+        &self,
+        server_url: &str,
+        token: &str,
+        endpoint_id: &str,
+        not_found_is_success: bool,
     ) -> Result<(), MobileError> {
         let base = Self::normalize_base_url(server_url)?;
         let url = format!("{base}/api/v1/devices/{endpoint_id}");
@@ -351,7 +415,7 @@ impl MobileServerClient {
             .await
             .map_err(|err| MobileError::network(format!("请求解绑设备失败：{err}")))?;
         let status = resp.status();
-        if status.is_success() || status == StatusCode::NOT_FOUND {
+        if status.is_success() || (not_found_is_success && status == StatusCode::NOT_FOUND) {
             return Ok(());
         }
         let body = resp.bytes().await.unwrap_or_default();
@@ -501,9 +565,8 @@ fn decode_api_error(status: StatusCode, raw: &[u8]) -> MobileError {
             return registration_error(kind, detail);
         }
         return match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                MobileError::AuthFailed { reason: detail }
-            }
+            StatusCode::UNAUTHORIZED => MobileError::AuthFailed { reason: detail },
+            StatusCode::FORBIDDEN => MobileError::PermissionDenied { reason: detail },
             StatusCode::BAD_REQUEST => MobileError::InvalidArgument { reason: detail },
             StatusCode::NOT_FOUND => MobileError::NotFound { reason: detail },
             StatusCode::CONFLICT => MobileError::Conflict { reason: detail },
@@ -573,6 +636,55 @@ mod tests {
             legacy_closed,
             MobileError::RegistrationClosed { .. }
         ));
+    }
+
+    #[test]
+    fn devices_envelope_requires_devices_array() {
+        assert!(
+            serde_json::from_str::<ServerDevicesEnvelope>(r#"{"controller_endpoint_ids":[]}"#)
+                .is_err()
+        );
+        let envelope: ServerDevicesEnvelope =
+            serde_json::from_str(r#"{"devices":[]}"#).expect("valid envelope");
+        assert!(envelope.devices.is_empty());
+        assert!(envelope.controller_endpoint_ids.is_empty());
+    }
+
+    #[test]
+    fn patch_request_serializes_wol_three_states() {
+        let omitted = serde_json::to_value(PatchMobileDeviceRequest::default()).unwrap();
+        assert_eq!(omitted, serde_json::json!({}));
+
+        let cleared = serde_json::to_value(PatchMobileDeviceRequest {
+            wol_mac: Some(None),
+            wol_broadcast: Some(None),
+            wol_port: Some(None),
+            ..PatchMobileDeviceRequest::default()
+        })
+        .unwrap();
+        assert_eq!(
+            cleared,
+            serde_json::json!({"wol_mac": null, "wol_broadcast": null, "wol_port": null})
+        );
+
+        let configured = serde_json::to_value(PatchMobileDeviceRequest {
+            name: Some("Studio".to_owned()),
+            favorite: Some(true),
+            wol_mac: Some(Some("aa:bb:cc:dd:ee:ff".to_owned())),
+            wol_broadcast: Some(Some("192.168.1.255".to_owned())),
+            wol_port: Some(Some(17)),
+        })
+        .unwrap();
+        assert_eq!(
+            configured,
+            serde_json::json!({
+                "name": "Studio",
+                "favorite": true,
+                "wol_mac": "aa:bb:cc:dd:ee:ff",
+                "wol_broadcast": "192.168.1.255",
+                "wol_port": 17
+            })
+        );
     }
 
     #[test]

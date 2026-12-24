@@ -14,7 +14,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use nndesk_application::ports::storage::{DeviceRepository, SettingsStore};
 use nndesk_domain::{
-    Device, DeviceDiscoverySource, DeviceStatus, EndpointIdentity, MacAddress, WakeOnLanConfig,
+    AccountScope, Device, DeviceDiscoverySource, DeviceStatus, EndpointIdentity, MacAddress,
+    WakeOnLanConfig,
 };
 
 use crate::{
@@ -69,12 +70,16 @@ impl MobileCoreRuntime {
         });
     }
 
-    /// 聚合本地 SQLite 设备簿、自建服缓存地址与实时局域网 mDNS 在线状态。
+    /// 聚合本地设备簿、自建服账号主机与实时局域网 mDNS 在线状态。
     pub(crate) async fn collect_merged_devices(
         &self,
     ) -> Result<Vec<MobileDeviceItem>, MobileError> {
         let local_ep = self.transport_hub.local_peer_address().endpoint_id;
-        let saved = self.device_repo.list_devices().await?;
+        let scope = self.account.active_account_scope();
+        let saved = match &scope {
+            Some(scope) => self.device_repo.list_account_devices(scope).await?,
+            None => self.device_repo.list_local_devices().await?,
+        };
         let lan_peers = self.transport_hub.discovered_lan_peers().await;
         let mut map: BTreeMap<EndpointIdentity, Device> = BTreeMap::new();
         for dev in saved {
@@ -87,6 +92,7 @@ impl MobileCoreRuntime {
                 continue;
             }
             if let Some(existing) = map.get_mut(&peer.endpoint_id) {
+                // mDNS 只补充在线与局域网地址，不覆盖服务端拥有的 name/favorite/wol。
                 existing.mark_online(peer.addresses, peer.discovered_at);
             } else if let Ok(mut discovered) = Device::new(
                 peer.device_name,
@@ -119,21 +125,61 @@ impl MobileCoreRuntime {
             .collect())
     }
 
+    /// 仅当当前账号范围确实包含该端点时返回范围，避免把本地设备误写回账号。
+    async fn account_scope_for_endpoint(
+        &self,
+        endpoint: &EndpointIdentity,
+    ) -> Result<Option<AccountScope>, MobileError> {
+        let Some(scope) = self.account.active_account_scope() else {
+            return Ok(None);
+        };
+        if self
+            .device_repo
+            .is_device_in_account_scope(&scope, endpoint)
+            .await?
+        {
+            Ok(Some(scope))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn load_device(&self, id: nndesk_domain::DeviceId) -> Result<Device, MobileError> {
+        self.device_repo
+            .get_device(id)
+            .await?
+            .ok_or_else(|| MobileError::NotFound {
+                reason: "目标设备不存在".to_owned(),
+            })
+    }
+
+    fn device_item_for(&self, updated: &Device) -> MobileDeviceItem {
+        let (hint, trusted) = self
+            .account
+            .lookup_peer_context(updated.endpoint_id.as_str());
+        MobileDeviceItem::from_domain(updated, hint.and_then(|h| h.relay_url), trusted)
+    }
+
     pub(crate) async fn rename_device_inner(
         &self,
         device_id: &str,
         new_name: String,
     ) -> Result<MobileDeviceItem, MobileError> {
         let id = parse_device_uuid(device_id)?;
+        let device = self.load_device(id).await?;
+        if self
+            .account_scope_for_endpoint(&device.endpoint_id)
+            .await?
+            .is_some()
+        {
+            let updated = self
+                .account
+                .rename_synced_device(device.endpoint_id.as_str(), new_name)
+                .await?;
+            return Ok(self.device_item_for(&updated));
+        }
         let updated = self.directory.rename_device(id, new_name).await?;
-        let (hint, trusted) = self
-            .account
-            .lookup_peer_context(updated.endpoint_id.as_str());
-        Ok(MobileDeviceItem::from_domain(
-            &updated,
-            hint.and_then(|h| h.relay_url),
-            trusted,
-        ))
+        Ok(self.device_item_for(&updated))
     }
 
     pub(crate) async fn set_device_favorite_inner(
@@ -142,15 +188,20 @@ impl MobileCoreRuntime {
         favorite: bool,
     ) -> Result<MobileDeviceItem, MobileError> {
         let id = parse_device_uuid(device_id)?;
+        let device = self.load_device(id).await?;
+        if self
+            .account_scope_for_endpoint(&device.endpoint_id)
+            .await?
+            .is_some()
+        {
+            let updated = self
+                .account
+                .set_synced_device_favorite(device.endpoint_id.as_str(), favorite)
+                .await?;
+            return Ok(self.device_item_for(&updated));
+        }
         let updated = self.directory.set_favorite(id, favorite).await?;
-        let (hint, trusted) = self
-            .account
-            .lookup_peer_context(updated.endpoint_id.as_str());
-        Ok(MobileDeviceItem::from_domain(
-            &updated,
-            hint.and_then(|h| h.relay_url),
-            trusted,
-        ))
+        Ok(self.device_item_for(&updated))
     }
 
     pub(crate) async fn configure_device_wol_inner(
@@ -180,15 +231,20 @@ impl MobileCoreRuntime {
             }
             None => None,
         };
+        let device = self.load_device(id).await?;
+        if self
+            .account_scope_for_endpoint(&device.endpoint_id)
+            .await?
+            .is_some()
+        {
+            let updated = self
+                .account
+                .configure_synced_device_wol(device.endpoint_id.as_str(), wol)
+                .await?;
+            return Ok(self.device_item_for(&updated));
+        }
         let updated = self.directory.configure_wol(id, wol).await?;
-        let (hint, trusted) = self
-            .account
-            .lookup_peer_context(updated.endpoint_id.as_str());
-        Ok(MobileDeviceItem::from_domain(
-            &updated,
-            hint.and_then(|h| h.relay_url),
-            trusted,
-        ))
+        Ok(self.device_item_for(&updated))
     }
 
     pub(crate) async fn wake_device_inner(&self, device_id: &str) -> Result<(), MobileError> {
@@ -201,6 +257,17 @@ impl MobileCoreRuntime {
 
     pub(crate) async fn delete_device_inner(&self, device_id: &str) -> Result<bool, MobileError> {
         let id = parse_device_uuid(device_id)?;
+        let device = self.load_device(id).await?;
+        if self
+            .account_scope_for_endpoint(&device.endpoint_id)
+            .await?
+            .is_some()
+        {
+            return self
+                .account
+                .delete_synced_device(device.endpoint_id.as_str())
+                .await;
+        }
         Ok(self.directory.delete_device(id).await?)
     }
 

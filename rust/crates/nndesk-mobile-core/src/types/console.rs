@@ -7,8 +7,9 @@ use nndesk_application::ports::{
     transport::RelayPolicy,
 };
 use nndesk_domain::{
-    AccessMode, ChromaSubsampling, ColorDepth, CursorMode, Device, DeviceDiscoverySource, DeviceOs,
-    DeviceStatus, QualityPreset, StreamProfile, VideoCodecKind,
+    AccessMode, ChromaSubsampling, ColorDepth, CursorMode, Device, DeviceDiscoverySource,
+    DeviceInfoItem, DeviceInfoKind, DeviceOs, DeviceStatus, QualityPreset, StreamProfile,
+    VideoCodecKind,
 };
 
 /// 移动端硬件安全密钥库主密钥封装桥接接口（由 Android Keystore 或 iOS Keychain 实现并注入 Rust `EncryptedSecretVault`）。
@@ -195,6 +196,62 @@ impl MobileDeviceItem {
             wol_port,
             same_account_trusted,
             last_seen_unix_secs: device.last_seen_at.map(|ts| ts.timestamp()),
+        }
+    }
+}
+
+/// “更多”页只读设备类别，刻意不携带设备主键、连接或修改能力。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum MobileDeviceInfoKind {
+    LocalHost,
+    LocalController,
+    MobileController,
+    DesktopController,
+    BrowserController,
+    UnknownController,
+}
+
+impl From<DeviceInfoKind> for MobileDeviceInfoKind {
+    /// 将领域只读类别无障碍映射为跨语言展示枚举。
+    fn from(value: DeviceInfoKind) -> Self {
+        match value {
+            DeviceInfoKind::LocalHost => Self::LocalHost,
+            DeviceInfoKind::LocalController => Self::LocalController,
+            DeviceInfoKind::MobileController => Self::MobileController,
+            DeviceInfoKind::DesktopController => Self::DesktopController,
+            DeviceInfoKind::BrowserController => Self::BrowserController,
+            DeviceInfoKind::UnknownController => Self::UnknownController,
+        }
+    }
+}
+
+/// “更多”页只读设备条目；不含 `device_id`，也不提供连接或修改入口。
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct MobileDeviceInfoItem {
+    pub endpoint_id: String,
+    pub name: String,
+    pub kind: MobileDeviceInfoKind,
+    pub platform: String,
+    pub online: Option<bool>,
+    pub last_seen_unix_secs: Option<i64>,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+    pub is_local: bool,
+}
+
+impl From<DeviceInfoItem> for MobileDeviceInfoItem {
+    /// 将应用层只读投影转换为 UniFFI 记录，时间转换为秒级时间戳。
+    fn from(value: DeviceInfoItem) -> Self {
+        Self {
+            endpoint_id: value.endpoint_id.as_str().to_owned(),
+            name: value.name,
+            kind: MobileDeviceInfoKind::from(value.kind),
+            platform: value.platform,
+            online: value.online,
+            last_seen_unix_secs: value.last_seen_at.map(|at| at.timestamp()),
+            relay_url: value.relay_url,
+            direct_addrs: value.direct_addrs,
+            is_local: value.is_local,
         }
     }
 }

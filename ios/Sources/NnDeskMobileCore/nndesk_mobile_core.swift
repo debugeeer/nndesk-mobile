@@ -742,6 +742,11 @@ public protocol MobileCoreRuntimeProtocol: AnyObject, Sendable {
     func listDevices() throws  -> [MobileDeviceItem]
     
     /**
+     * 返回“更多”页只读设备信息：本机固定居首，再列出云端主控与委托控制端。
+     */
+    func listMoreDevices()  -> [MobileDeviceInfoItem]
+    
+    /**
      * 查询最近连接胶囊列表。
      */
     func listRecentPeers()  -> [MobileRecentPeer]
@@ -805,6 +810,11 @@ public protocol MobileCoreRuntimeProtocol: AnyObject, Sendable {
      * 探测自建 `nndesk-server` 健康状态与网络延迟。
      */
     func probeServer(serverUrl: String) async throws  -> MobileServerProbe
+    
+    /**
+     * 前台 30 秒周期同步与恢复钩子；语义上等同安全刷新账号心跳和设备列表。
+     */
+    func refreshAccountHeartbeatAndDevices() async throws  -> [MobileDeviceItem]
     
     /**
      * 注册自建服务器账号并自动同步受控主机列表。
@@ -1159,6 +1169,18 @@ open func listDevices()throws  -> [MobileDeviceItem]  {
 }
     
     /**
+     * 返回“更多”页只读设备信息：本机固定居首，再列出云端主控与委托控制端。
+     */
+open func listMoreDevices() -> [MobileDeviceInfoItem]  {
+    return try!  FfiConverterSequenceTypeMobileDeviceInfoItem.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_list_more_devices(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * 查询最近连接胶囊列表。
      */
 open func listRecentPeers() -> [MobileRecentPeer]  {
@@ -1366,6 +1388,25 @@ open func probeServer(serverUrl: String)async throws  -> MobileServerProbe  {
             completeFunc: ffi_nndesk_mobile_core_rust_future_complete_rust_buffer,
             freeFunc: ffi_nndesk_mobile_core_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeMobileServerProbe_lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * 前台 30 秒周期同步与恢复钩子；语义上等同安全刷新账号心跳和设备列表。
+     */
+open func refreshAccountHeartbeatAndDevices()async throws  -> [MobileDeviceItem]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_refresh_account_heartbeat_and_devices(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_nndesk_mobile_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nndesk_mobile_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nndesk_mobile_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeMobileDeviceItem.lift,
             errorHandler: FfiConverterTypeMobileError_lift
         )
 }
@@ -5483,7 +5524,7 @@ public struct MobileConnectRequest: Equatable, Hashable {
          */audioEnabled: Bool, 
         /**
          * 本机屏幕最高支持的刷新率（供握手 `CodecCapabilities.max_fps` 如实上报）。
-         */maxScreenFps: Int32,
+         */maxScreenFps: Int32, 
         /**
          * 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
          */allowUnattendedFallback: Bool = false) {
@@ -5527,7 +5568,7 @@ public struct FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer {
                 qualityPreset: FfiConverterTypeMobileQualityPreset.read(from: &buf), 
                 targetFps: FfiConverterInt32.read(from: &buf), 
                 audioEnabled: FfiConverterBool.read(from: &buf), 
-                maxScreenFps: FfiConverterInt32.read(from: &buf),
+                maxScreenFps: FfiConverterInt32.read(from: &buf), 
                 allowUnattendedFallback: FfiConverterBool.read(from: &buf)
         )
     }
@@ -5638,6 +5679,91 @@ public func FfiConverterTypeMobileCursorSnapshot_lift(_ buf: RustBuffer) throws 
 #endif
 @Sendable public func FfiConverterTypeMobileCursorSnapshot_lower(_ value: MobileCursorSnapshot) -> RustBuffer {
     return FfiConverterTypeMobileCursorSnapshot.lower(value)
+}
+
+
+/**
+ * “更多”页只读设备条目；不含 `device_id`，也不提供连接或修改入口。
+ */
+public struct MobileDeviceInfoItem: Equatable, Hashable {
+    public var endpointId: String
+    public var name: String
+    public var kind: MobileDeviceInfoKind
+    public var platform: String
+    public var online: Bool?
+    public var lastSeenUnixSecs: Int64?
+    public var relayUrl: String?
+    public var directAddrs: [String]
+    public var isLocal: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(endpointId: String, name: String, kind: MobileDeviceInfoKind, platform: String, online: Bool?, lastSeenUnixSecs: Int64?, relayUrl: String?, directAddrs: [String], isLocal: Bool) {
+        self.endpointId = endpointId
+        self.name = name
+        self.kind = kind
+        self.platform = platform
+        self.online = online
+        self.lastSeenUnixSecs = lastSeenUnixSecs
+        self.relayUrl = relayUrl
+        self.directAddrs = directAddrs
+        self.isLocal = isLocal
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileDeviceInfoItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileDeviceInfoItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileDeviceInfoItem {
+        return
+            try MobileDeviceInfoItem(
+                endpointId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterTypeMobileDeviceInfoKind.read(from: &buf), 
+                platform: FfiConverterString.read(from: &buf), 
+                online: FfiConverterOptionBool.read(from: &buf), 
+                lastSeenUnixSecs: FfiConverterOptionInt64.read(from: &buf), 
+                relayUrl: FfiConverterOptionString.read(from: &buf), 
+                directAddrs: FfiConverterSequenceString.read(from: &buf), 
+                isLocal: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileDeviceInfoItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.endpointId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterTypeMobileDeviceInfoKind.write(value.kind, into: &buf)
+        FfiConverterString.write(value.platform, into: &buf)
+        FfiConverterOptionBool.write(value.online, into: &buf)
+        FfiConverterOptionInt64.write(value.lastSeenUnixSecs, into: &buf)
+        FfiConverterOptionString.write(value.relayUrl, into: &buf)
+        FfiConverterSequenceString.write(value.directAddrs, into: &buf)
+        FfiConverterBool.write(value.isLocal, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileDeviceInfoItem_lift(_ buf: RustBuffer) throws -> MobileDeviceInfoItem {
+    return try FfiConverterTypeMobileDeviceInfoItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileDeviceInfoItem_lower(_ value: MobileDeviceInfoItem) -> RustBuffer {
+    return FfiConverterTypeMobileDeviceInfoItem.lower(value)
 }
 
 
@@ -7239,7 +7365,7 @@ public struct MobileSessionSnapshot: Equatable, Hashable {
          */activeDecoderName: String? = nil, 
         /**
          * 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
-         */videoStallWarning: String? = nil,
+         */videoStallWarning: String? = nil, 
         /**
          * 当前活跃会话实际认证成功的方法，供平台保存重连请求时防止重新错误推断。
          */authKind: MobileAuthKind) {
@@ -7329,7 +7455,7 @@ public struct FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer {
                 remoteFontZoomSteps: FfiConverterInt32.read(from: &buf), 
                 videoRecoveryStage: FfiConverterInt32.read(from: &buf), 
                 activeDecoderName: FfiConverterOptionString.read(from: &buf), 
-                videoStallWarning: FfiConverterOptionString.read(from: &buf),
+                videoStallWarning: FfiConverterOptionString.read(from: &buf), 
                 authKind: FfiConverterTypeMobileAuthKind.read(from: &buf)
         )
     }
@@ -8275,6 +8401,103 @@ public func FfiConverterTypeMobileColorKind_lift(_ buf: RustBuffer) throws -> Mo
 #endif
 @Sendable public func FfiConverterTypeMobileColorKind_lower(_ value: MobileColorKind) -> RustBuffer {
     return FfiConverterTypeMobileColorKind.lower(value)
+}
+
+
+
+/**
+ * “更多”页只读设备类别，刻意不携带设备主键、连接或修改能力。
+ */
+
+public enum MobileDeviceInfoKind: Equatable, Hashable {
+    
+    case localHost
+    case localController
+    case mobileController
+    case desktopController
+    case browserController
+    case unknownController
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MobileDeviceInfoKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileDeviceInfoKind: FfiConverterRustBuffer {
+    typealias SwiftType = MobileDeviceInfoKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileDeviceInfoKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .localHost
+        
+        case 2: return .localController
+        
+        case 3: return .mobileController
+        
+        case 4: return .desktopController
+        
+        case 5: return .browserController
+        
+        case 6: return .unknownController
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileDeviceInfoKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .localHost:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .localController:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .mobileController:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .desktopController:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .browserController:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .unknownController:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileDeviceInfoKind_lift(_ buf: RustBuffer) throws -> MobileDeviceInfoKind {
+    return try FfiConverterTypeMobileDeviceInfoKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileDeviceInfoKind_lower(_ value: MobileDeviceInfoKind) -> RustBuffer {
+    return FfiConverterTypeMobileDeviceInfoKind.lower(value)
 }
 
 
@@ -10533,6 +10756,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileDeviceInfoItem: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileDeviceInfoItem]
+
+    public static func write(_ value: [MobileDeviceInfoItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileDeviceInfoItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileDeviceInfoItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileDeviceInfoItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileDeviceInfoItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileDeviceItem: FfiConverterRustBuffer {
     typealias SwiftType = [MobileDeviceItem]
 
@@ -10927,6 +11175,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_devices() != 714) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_more_devices() != 20286) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_recent_peers() != 49675) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -10964,6 +11215,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_probe_server() != 51229) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_refresh_account_heartbeat_and_devices() != 14068) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_register_account() != 13932) {

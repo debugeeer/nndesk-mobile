@@ -19,7 +19,10 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use nndesk_application::{directory::DeviceDirectoryService, ports::storage::AppSettings};
+use nndesk_application::{
+    build_more_device_info_items, directory::DeviceDirectoryService, ports::storage::AppSettings,
+};
+use nndesk_domain::{DeviceInfoItem, DeviceInfoKind};
 use nndesk_infrastructure::{DataDirLayout, SqliteDeviceRepository, TomlSettingsStore};
 
 use crate::{
@@ -34,11 +37,12 @@ use crate::{
         port_forward_client::check_local_tcp_port_standalone,
     },
     types::{
-        MobileAccountSnapshot, MobileConnectRequest, MobileDeviceItem, MobileDeviceOs,
-        MobileLinkDiagnosis, MobileLocalPortCheck, MobileMasterKeyProvider,
+        MobileAccountSnapshot, MobileConnectRequest, MobileDeviceInfoItem, MobileDeviceItem,
+        MobileDeviceOs, MobileLinkDiagnosis, MobileLocalPortCheck, MobileMasterKeyProvider,
         MobileParsedAssistInput, MobilePortForwardListener, MobileRecentPeer, MobileRemoteAppItem,
         MobileRuntimeConfig, MobileServerProbe, MobileSessionListener, MobileSettings,
         MobileTerminalListener, MobileToolTarget, MobileTransferListener,
+        default_mobile_device_name,
     },
 };
 
@@ -105,6 +109,39 @@ impl MobileCoreRuntime {
     /// 返回合并后的「设备」与局域网受控主机列表（收藏置顶 -> 在线优先，绝不含本机自身）。
     pub fn list_devices(&self) -> Result<Vec<MobileDeviceItem>, MobileError> {
         self.tokio_rt.block_on(self.collect_merged_devices())
+    }
+
+    /// 返回“更多”页只读设备信息：本机固定居首，再列出云端主控与委托控制端。
+    pub fn list_more_devices(&self) -> Vec<MobileDeviceInfoItem> {
+        let local = self.transport_hub.local_peer_address();
+        let configured = self.current_device_name();
+        let local_name = if configured.trim().is_empty() {
+            default_mobile_device_name(&self.client_os).to_owned()
+        } else {
+            configured
+        };
+        let local_item = DeviceInfoItem {
+            endpoint_id: local.endpoint_id.clone(),
+            name: local_name,
+            kind: DeviceInfoKind::LocalController,
+            platform: self.client_os.clone(),
+            online: Some(true),
+            last_seen_at: Some(chrono::Utc::now()),
+            relay_url: local.relay_url.clone(),
+            direct_addrs: local.direct_addrs.clone(),
+            is_local: true,
+            service_mode_summary: None,
+        };
+        let (host_endpoints, controllers) = self.account.more_projection_snapshot();
+        build_more_device_info_items(
+            local_item,
+            std::slice::from_ref(&local.endpoint_id),
+            &host_endpoints,
+            &controllers,
+        )
+        .into_iter()
+        .map(MobileDeviceInfoItem::from)
+        .collect()
     }
 
     /// 智能拆填单框或剪贴板中的 `nnd1:` 分享口令与 6 位临时 PIN。
@@ -245,6 +282,15 @@ impl MobileCoreRuntime {
 
     /// 立即向自建服刷新本机主控状态并拉取最新受控电脑列表。
     pub async fn sync_account_devices(
+        self: Arc<Self>,
+    ) -> Result<Vec<MobileDeviceItem>, MobileError> {
+        let rt = Arc::clone(&self);
+        self.spawn_on_tokio(async move { rt.sync_account_devices_inner().await })
+            .await
+    }
+
+    /// 前台 30 秒周期同步与恢复钩子；语义上等同安全刷新账号心跳和设备列表。
+    pub async fn refresh_account_heartbeat_and_devices(
         self: Arc<Self>,
     ) -> Result<Vec<MobileDeviceItem>, MobileError> {
         let rt = Arc::clone(&self);
@@ -409,5 +455,104 @@ impl MobileCoreRuntime {
             async move { MobilePortForwardClient::open(rt, target, listener).await },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use chrono::Utc;
+    use nndesk_domain::{CloudControllerEntry, EndpointIdentity};
+
+    use super::MobileCoreRuntime;
+    use crate::types::{MobileDeviceInfoKind, MobileMasterKeyProvider, MobileRuntimeConfig};
+
+    #[derive(Default)]
+    struct MemoryKeyProvider {
+        slot: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl MobileMasterKeyProvider for MemoryKeyProvider {
+        fn load_master_key(&self) -> Option<Vec<u8>> {
+            self.slot.lock().unwrap().clone()
+        }
+
+        fn store_master_key(&self, key: Vec<u8>) {
+            *self.slot.lock().unwrap() = Some(key);
+        }
+
+        fn delete_master_key(&self) {
+            *self.slot.lock().unwrap() = None;
+        }
+    }
+
+    fn runtime() -> Arc<MobileCoreRuntime> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = MobileCoreRuntime::create(
+            MobileRuntimeConfig {
+                files_dir: format!("{}", dir.path().join("files").display()),
+                cache_dir: format!("{}", dir.path().join("cache").display()),
+                device_name: "Pixel Test".to_owned(),
+                client_os: Some("android".to_owned()),
+            },
+            Arc::new(MemoryKeyProvider::default()),
+        )
+        .expect("runtime");
+        let _ = dir.keep();
+        rt
+    }
+
+    #[test]
+    fn more_devices_puts_local_phone_first_without_remote_hosts() {
+        let rt = runtime();
+        let items = rt.list_more_devices();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_local);
+        assert_eq!(items[0].kind, MobileDeviceInfoKind::LocalController);
+        assert_eq!(items[0].platform, "android");
+        assert_eq!(items[0].endpoint_id, rt.local_endpoint_id());
+        assert_eq!(items[0].online, Some(true));
+    }
+
+    #[test]
+    fn more_devices_folds_delegated_desktop_and_keeps_unpaired_controllers() {
+        let rt = runtime();
+        let host_b = EndpointIdentity::parse("b".repeat(32)).unwrap();
+        let delegated = CloudControllerEntry {
+            endpoint_id: EndpointIdentity::parse("d".repeat(32)).unwrap(),
+            name: "Linked Desktop".to_owned(),
+            platform: "windows".to_owned(),
+            client_kind: Some("desktop".to_owned()),
+            host_endpoint_id: Some(host_b.clone()),
+            online: true,
+            last_seen_at: Some(Utc::now()),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+        };
+        let browser = CloudControllerEntry {
+            endpoint_id: EndpointIdentity::parse("e".repeat(32)).unwrap(),
+            name: "Browser Tab".to_owned(),
+            platform: "web".to_owned(),
+            client_kind: Some("web".to_owned()),
+            host_endpoint_id: None,
+            online: true,
+            last_seen_at: Some(Utc::now()),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+        };
+        {
+            let mut guard = rt.account.state.lock().unwrap();
+            guard.cloud_host_endpoints = vec![host_b];
+            guard.cloud_controllers = vec![delegated, browser.clone()];
+        }
+        let items = rt.list_more_devices();
+        assert!(items[0].is_local);
+        assert!(!items.iter().any(|item| item.name == "Linked Desktop"));
+        assert!(items.iter().any(|item| {
+            item.endpoint_id == browser.endpoint_id.as_str()
+                && item.kind == MobileDeviceInfoKind::BrowserController
+        }));
+        let _ = browser;
     }
 }

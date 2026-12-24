@@ -964,6 +964,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_devices(
     ): Int
+    external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_more_devices(
+    ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_recent_peers(
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_remote_apps(
@@ -989,6 +991,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_parse_assist_input(
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_probe_server(
+    ): Int
+    external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_refresh_account_heartbeat_and_devices(
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_register_account(
     ): Int
@@ -1249,6 +1253,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_list_devices(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_list_more_devices(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_list_recent_peers(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_list_remote_apps(`ptr`: Long,`target`: RustBuffer.ByValue,
@@ -1274,6 +1280,8 @@ internal object UniffiLib {
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_parse_assist_input(`ptr`: Long,`rawText`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_probe_server(`ptr`: Long,`serverUrl`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_refresh_account_heartbeat_and_devices(`ptr`: Long,
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_register_account(`ptr`: Long,`serverUrl`: RustBuffer.ByValue,`username`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,`inviteCode`: RustBuffer.ByValue,
     ): Long
@@ -1705,6 +1713,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_devices() and 0xFFFF) != 714) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_more_devices() and 0xFFFF) != 20286) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_recent_peers() and 0xFFFF) != 49675) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1742,6 +1753,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_probe_server() and 0xFFFF) != 51229) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_refresh_account_heartbeat_and_devices() and 0xFFFF) != 14068) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_register_account() and 0xFFFF) != 13932) {
@@ -2661,6 +2675,11 @@ public interface MobileCoreRuntimeInterface {
     fun `listDevices`(): List<MobileDeviceItem>
     
     /**
+     * 返回“更多”页只读设备信息：本机固定居首，再列出云端主控与委托控制端。
+     */
+    fun `listMoreDevices`(): List<MobileDeviceInfoItem>
+    
+    /**
      * 查询最近连接胶囊列表。
      */
     fun `listRecentPeers`(): List<MobileRecentPeer>
@@ -2724,6 +2743,11 @@ public interface MobileCoreRuntimeInterface {
      * 探测自建 `nndesk-server` 健康状态与网络延迟。
      */
     suspend fun `probeServer`(`serverUrl`: kotlin.String): MobileServerProbe
+    
+    /**
+     * 前台 30 秒周期同步与恢复钩子；语义上等同安全刷新账号心跳和设备列表。
+     */
+    suspend fun `refreshAccountHeartbeatAndDevices`(): List<MobileDeviceItem>
     
     /**
      * 注册自建服务器账号并自动同步受控主机列表。
@@ -3203,6 +3227,22 @@ open class MobileCoreRuntime: Disposable, AutoCloseable, MobileCoreRuntimeInterf
 
     
     /**
+     * 返回“更多”页只读设备信息：本机固定居首，再列出云端主控与委托控制端。
+     */override fun `listMoreDevices`(): List<MobileDeviceInfoItem> {
+            return FfiConverterSequenceTypeMobileDeviceInfoItem.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_list_more_devices(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * 查询最近连接胶囊列表。
      */override fun `listRecentPeers`(): List<MobileRecentPeer> {
             return FfiConverterSequenceTypeMobileRecentPeer.lift(
@@ -3481,6 +3521,30 @@ open class MobileCoreRuntime: Disposable, AutoCloseable, MobileCoreRuntimeInterf
         { future -> UniffiLib.ffi_nndesk_mobile_core_rust_future_free_rust_buffer(future) },
         // lift function
         { FfiConverterTypeMobileServerProbe.lift(it) },
+        // Error FFI converter
+        MobileException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * 前台 30 秒周期同步与恢复钩子；语义上等同安全刷新账号心跳和设备列表。
+     */
+    @Throws(MobileException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `refreshAccountHeartbeatAndDevices`() : List<MobileDeviceItem> {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_refresh_account_heartbeat_and_devices(
+                uniffiHandle,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_nndesk_mobile_core_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterSequenceTypeMobileDeviceItem.lift(it) },
         // Error FFI converter
         MobileException.ErrorHandler,
     )
@@ -9183,11 +9247,11 @@ data class MobileConnectRequest (
      * 本机屏幕最高支持的刷新率（供握手 `CodecCapabilities.max_fps` 如实上报）。
      */
     var `maxScreenFps`: kotlin.Int
-    ,
+    , 
     /**
      * 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
      */
-    var `allowUnattendedFallback`: kotlin.Boolean = false
+    var `allowUnattendedFallback`: kotlin.Boolean = false 
     
 ){
     
@@ -9313,6 +9377,82 @@ public object FfiConverterTypeMobileCursorSnapshot: FfiConverterRustBuffer<Mobil
             FfiConverterInt.write(value.`hotspotX`, buf)
             FfiConverterInt.write(value.`hotspotY`, buf)
             FfiConverterByteArray.write(value.`rgbaPixels`, buf)
+    }
+}
+
+
+
+/**
+ * “更多”页只读设备条目；不含 `device_id`，也不提供连接或修改入口。
+ */
+data class MobileDeviceInfoItem (
+    var `endpointId`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    , 
+    var `kind`: MobileDeviceInfoKind
+    , 
+    var `platform`: kotlin.String
+    , 
+    var `online`: kotlin.Boolean?
+    , 
+    var `lastSeenUnixSecs`: kotlin.Long?
+    , 
+    var `relayUrl`: kotlin.String?
+    , 
+    var `directAddrs`: List<kotlin.String>
+    , 
+    var `isLocal`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileDeviceInfoItem: FfiConverterRustBuffer<MobileDeviceInfoItem> {
+    override fun read(buf: ByteBuffer): MobileDeviceInfoItem {
+        return MobileDeviceInfoItem(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeMobileDeviceInfoKind.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileDeviceInfoItem) = (
+            FfiConverterString.allocationSize(value.`endpointId`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterTypeMobileDeviceInfoKind.allocationSize(value.`kind`) +
+            FfiConverterString.allocationSize(value.`platform`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`online`) +
+            FfiConverterOptionalLong.allocationSize(value.`lastSeenUnixSecs`) +
+            FfiConverterOptionalString.allocationSize(value.`relayUrl`) +
+            FfiConverterSequenceString.allocationSize(value.`directAddrs`) +
+            FfiConverterBoolean.allocationSize(value.`isLocal`)
+    )
+
+    override fun write(value: MobileDeviceInfoItem, buf: ByteBuffer) {
+            FfiConverterString.write(value.`endpointId`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterTypeMobileDeviceInfoKind.write(value.`kind`, buf)
+            FfiConverterString.write(value.`platform`, buf)
+            FfiConverterOptionalBoolean.write(value.`online`, buf)
+            FfiConverterOptionalLong.write(value.`lastSeenUnixSecs`, buf)
+            FfiConverterOptionalString.write(value.`relayUrl`, buf)
+            FfiConverterSequenceString.write(value.`directAddrs`, buf)
+            FfiConverterBoolean.write(value.`isLocal`, buf)
     }
 }
 
@@ -10674,7 +10814,7 @@ data class MobileSessionSnapshot (
      * 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
      */
     var `videoStallWarning`: kotlin.String? = null 
-    ,
+    , 
     /**
      * 当前活跃会话实际认证成功的方法，供平台保存重连请求时防止重新错误推断。
      */
@@ -11530,6 +11670,47 @@ public object FfiConverterTypeMobileColorKind: FfiConverterRustBuffer<MobileColo
     override fun allocationSize(value: MobileColorKind) = 4UL
 
     override fun write(value: MobileColorKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * “更多”页只读设备类别，刻意不携带设备主键、连接或修改能力。
+ */
+
+enum class MobileDeviceInfoKind {
+    
+    LOCAL_HOST,
+    LOCAL_CONTROLLER,
+    MOBILE_CONTROLLER,
+    DESKTOP_CONTROLLER,
+    BROWSER_CONTROLLER,
+    UNKNOWN_CONTROLLER;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileDeviceInfoKind: FfiConverterRustBuffer<MobileDeviceInfoKind> {
+    override fun read(buf: ByteBuffer) = try {
+        MobileDeviceInfoKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: MobileDeviceInfoKind) = 4UL
+
+    override fun write(value: MobileDeviceInfoKind, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -13029,6 +13210,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMobileDeviceInfoItem: FfiConverterRustBuffer<List<MobileDeviceInfoItem>> {
+    override fun read(buf: ByteBuffer): List<MobileDeviceInfoItem> {
+        val len = buf.getInt()
+        return List<MobileDeviceInfoItem>(len) {
+            FfiConverterTypeMobileDeviceInfoItem.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MobileDeviceInfoItem>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMobileDeviceInfoItem.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MobileDeviceInfoItem>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMobileDeviceInfoItem.write(it, buf)
         }
     }
 }

@@ -153,6 +153,7 @@ fn legacy_server_400_and_422_on_mobile_register_fall_back_gracefully() {
                         name: "Mobile Test".to_owned(),
                         os: os_label.to_owned(),
                         role: "controller".to_owned(),
+                        client_kind: None,
                         relay_url: None,
                         direct_addrs: Vec::new(),
                     },
