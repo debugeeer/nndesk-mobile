@@ -13,14 +13,38 @@ internal data class LocalDeviceNameFormState(
     val submitting: Boolean = false,
     val errorMessage: String? = null,
 ) {
+    val trimmedName: String
+        get() = draft.trim()
+
+    val characterCount: Int
+        get() = trimmedName.codePointCount(0, trimmedName.length)
+
+    /** 与 iOS/Rust 一致的 1–64 Unicode 码点校验；过长输入不得静默截断。 */
+    val validationError: String?
+        get() = when {
+            trimmedName.isEmpty() -> "设备名称不能为空"
+            characterCount > MAX_LENGTH -> "设备名称不能超过 $MAX_LENGTH 个字符"
+            else -> null
+        }
+
+    val displayError: String?
+        get() = errorMessage ?: validationError
+
     val canSubmit: Boolean
-        get() = !submitting && draft.trim().isNotEmpty()
+        get() = !submitting && validationError == null
 
     fun withDraft(value: String): LocalDeviceNameFormState =
         copy(draft = value, errorMessage = null)
 
-    fun startSubmit(): LocalDeviceNameFormState =
-        copy(submitting = true, errorMessage = null)
+    /** 无效草稿直接留在表单内联错误态，有效草稿才进入提交中状态。 */
+    fun startSubmit(): LocalDeviceNameFormState {
+        val validation = validationError
+        return if (validation != null) {
+            copy(submitting = false, errorMessage = validation)
+        } else {
+            copy(submitting = true, errorMessage = null)
+        }
+    }
 
     fun completeSuccess(canonicalName: String): LocalDeviceNameFormState =
         copy(
@@ -44,5 +68,9 @@ internal data class LocalDeviceNameFormState(
             authoritativeName = name,
             draft = if (userEdited) draft else name,
         )
+    }
+
+    companion object {
+        const val MAX_LENGTH = 64
     }
 }

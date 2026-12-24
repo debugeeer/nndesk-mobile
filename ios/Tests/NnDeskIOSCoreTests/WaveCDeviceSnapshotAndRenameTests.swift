@@ -144,7 +144,7 @@ final class WaveCDeviceSnapshotAndRenameTests: XCTestCase {
         await waitUntil { mock.loadDeviceSnapshotCallCount == 1 && store.devices == [host] }
         XCTAssertEqual(store.devices, [host])
         XCTAssertEqual(store.moreDevices, [local])
-        XCTAssertEqual(mock.listDevicesCallCount, 0, "bindBackend 不得同步调用 listDevices()") 
+        XCTAssertEqual(mock.listDevicesCallCount, 0, "bindBackend 不得同步调用 listDevices()")
         XCTAssertEqual(mock.loadDeviceSnapshotCallCount, 1)
     }
 
@@ -253,7 +253,7 @@ final class WaveCDeviceSnapshotAndRenameTests: XCTestCase {
                 name: "账号主机",
                 endpointId: "ep-saved",
                 shortEndpointId: "ep-saved",
-                discoverySource: .saved
+                discoverySource: .accountSync
             )
             let lanHost = DeviceItem(
                 deviceId: "host-lan",
@@ -279,16 +279,14 @@ final class WaveCDeviceSnapshotAndRenameTests: XCTestCase {
                 toasts.append((text, style))
             }
             mock.mockAccount = AccountSnapshot()
-            let authFailure = "401 unauthorized"
+            let authFailure = MobileError.AuthFailed(reason: "401 unauthorized")
+            mock.failureHandler = { _ in throw authFailure }
             switch mutation {
             case .rename:
-                mock.renameFailureError = authFailure
                 _ = await store.renameDevice(deviceId: savedHost.deviceId, newName: "被拒绝名称")
             case .favorite:
-                mock.favoriteFailureError = authFailure
                 _ = await store.toggleFavorite(deviceId: savedHost.deviceId)
             case .configureWol:
-                mock.wolFailureError = authFailure
                 _ = await store.configureWol(
                     deviceId: savedHost.deviceId,
                     macAddress: "AA:BB:CC:DD:EE:FF",
@@ -296,7 +294,6 @@ final class WaveCDeviceSnapshotAndRenameTests: XCTestCase {
                     port: 9
                 )
             case .delete:
-                mock.deleteFailureError = authFailure
                 _ = await store.deleteDevice(deviceId: savedHost.deviceId)
             }
 
@@ -383,7 +380,7 @@ final class WaveCDeviceSnapshotAndRenameTests: XCTestCase {
             name: "旧账号主机",
             endpointId: "ep-stale",
             shortEndpointId: "ep-stale",
-            discoverySource: .saved
+            discoverySource: .accountSync
         )
         let lanHost = DeviceItem(
             deviceId: "lan-only",
@@ -498,54 +495,4 @@ final class WaveCDeviceSnapshotAndRenameTests: XCTestCase {
         let renamed = try await backend.loadDeviceSnapshotAsync()
         XCTAssertEqual(renamed.moreDevices.filter(\.isLocal).map(\.name), ["Pocket Phone"])
     }
-}
-
-private actor CallCounter {
-    private var value = 0
-
-    func next() -> Int {
-        value += 1
-        return value
-    }
-
-    var current: Int { value }
-}
-
-private actor TestGate<Value: Sendable> {
-    private var continuation: CheckedContinuation<Value, Error>?
-    private var waiting = false
-
-    var isWaiting: Bool { waiting }
-
-    func suspend() async throws -> Value {
-        waiting = true
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-        }
-    }
-
-    func resume(with value: Value) {
-        continuation?.resume(returning: value)
-        continuation = nil
-    }
-}
-
-private func waitForGate<Value: Sendable>(_ gate: TestGate<Value>) async {
-    for _ in 0..<400 {
-        if await gate.isWaiting { return }
-        await Task.yield()
-    }
-    XCTFail("等待异步门闩超时")
-}
-
-@MainActor
-private func waitUntil(
-    timeoutTicks: Int = 800,
-    _ condition: @MainActor () -> Bool
-) async {
-    for _ in 0..<timeoutTicks {
-        if condition() { return }
-        await Task.yield()
-    }
-    XCTFail("等待异步条件超时")
 }

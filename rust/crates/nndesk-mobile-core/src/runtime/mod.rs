@@ -5,6 +5,7 @@
 
 pub mod bootstrap;
 pub mod control_rpc;
+mod device_mutations;
 pub mod diagnostics;
 pub mod diagnostics_local;
 pub mod helpers;
@@ -39,10 +40,10 @@ use crate::{
     types::{
         MobileAccountSnapshot, MobileConnectRequest, MobileDeviceInfoItem, MobileDeviceItem,
         MobileDeviceOs, MobileDeviceSnapshotDto, MobileLinkDiagnosis, MobileLocalPortCheck,
-        MobileMasterKeyProvider, MobileParsedAssistInput, MobilePortForwardListener,
-        MobileRecentPeer, MobileRemoteAppItem, MobileRuntimeConfig, MobileServerProbe,
-        MobileSessionListener, MobileSettings, MobileTerminalListener, MobileToolTarget,
-        MobileTransferListener, default_mobile_device_name,
+        MobileLogoutResult, MobileMasterKeyProvider, MobileParsedAssistInput,
+        MobilePortForwardListener, MobileRecentPeer, MobileRemoteAppItem, MobileRuntimeConfig,
+        MobileServerProbe, MobileSessionListener, MobileSettings, MobileTerminalListener,
+        MobileToolTarget, MobileTransferListener, default_mobile_device_name,
     },
 };
 
@@ -292,8 +293,8 @@ impl MobileCoreRuntime {
         .await
     }
 
-    /// 退出账号登录并立即从服务端吊销本机免密主控信任。
-    pub async fn logout_account(self: Arc<Self>) -> Result<(), MobileError> {
+    /// 退出账号登录，分别返回本地清理、服务端解绑与令牌注销结果，失败不会被静默忽略。
+    pub async fn logout_account(self: Arc<Self>) -> Result<MobileLogoutResult, MobileError> {
         let rt = Arc::clone(&self);
         self.spawn_on_tokio(async move { rt.logout_account_inner().await })
             .await
@@ -632,9 +633,10 @@ mod tests {
             });
         }
 
+        let context = rt.tokio_rt.block_on(rt.account.capture_operation_context());
         let (resolved, resolved_scope) = rt
             .tokio_rt
-            .block_on(rt.resolve_device_for_mutation(local.id))
+            .block_on(rt.resolve_device_for_mutation(local.id, &context))
             .expect("resolve scoped device");
         assert_eq!(resolved_scope.as_ref(), Some(&scope));
         assert_eq!(resolved.name, "Account Name");

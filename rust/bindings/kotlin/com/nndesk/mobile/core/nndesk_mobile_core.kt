@@ -1745,7 +1745,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_login_account() and 0xFFFF) != 20799) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_logout_account() and 0xFFFF) != 32022) {
+    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_logout_account() and 0xFFFF) != 54215) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_notify_network_changed() and 0xFFFF) != 53134) {
@@ -2729,9 +2729,9 @@ public interface MobileCoreRuntimeInterface {
     suspend fun `loginAccount`(`serverUrl`: kotlin.String, `username`: kotlin.String, `password`: kotlin.String): MobileAccountSnapshot
     
     /**
-     * 退出账号登录并立即从服务端吊销本机免密主控信任。
+     * 退出账号登录，分别返回本地清理、服务端解绑与令牌注销结果，失败不会被静默忽略。
      */
-    suspend fun `logoutAccount`()
+    suspend fun `logoutAccount`(): MobileLogoutResult
     
     /**
      * 供 Android `ConnectivityManager` 在 Wi-Fi ↔ 5G 切网时主动调用，重绑端点并触发会话平滑重连。
@@ -3416,11 +3416,11 @@ open class MobileCoreRuntime: Disposable, AutoCloseable, MobileCoreRuntimeInterf
 
     
     /**
-     * 退出账号登录并立即从服务端吊销本机免密主控信任。
+     * 退出账号登录，分别返回本地清理、服务端解绑与令牌注销结果，失败不会被静默忽略。
      */
     @Throws(MobileException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `logoutAccount`() {
+    override suspend fun `logoutAccount`() : MobileLogoutResult {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_logout_account(
@@ -3428,12 +3428,11 @@ open class MobileCoreRuntime: Disposable, AutoCloseable, MobileCoreRuntimeInterf
                 
             )
         },
-        { future, callback, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_poll_void(future, callback, continuation) },
-        { future, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_complete_void(future, continuation) },
-        { future -> UniffiLib.ffi_nndesk_mobile_core_rust_future_free_void(future) },
+        { future, callback, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_nndesk_mobile_core_rust_future_free_rust_buffer(future) },
         // lift function
-        { },
-        
+        { FfiConverterTypeMobileLogoutResult.lift(it) },
         // Error FFI converter
         MobileException.ErrorHandler,
     )
@@ -9549,6 +9548,11 @@ data class MobileDeviceItem (
     , 
     var `discoverySource`: MobileDiscoverySource
     , 
+    /**
+     * 显式账号关联归属；与免密信任标记独立，旧版只读账号主机也能准确识别。
+     */
+    var `accountOwned`: kotlin.Boolean
+    , 
     var `favorite`: kotlin.Boolean
     , 
     var `lanAddresses`: List<kotlin.String>
@@ -9590,6 +9594,7 @@ public object FfiConverterTypeMobileDeviceItem: FfiConverterRustBuffer<MobileDev
             FfiConverterTypeMobileDeviceStatus.read(buf),
             FfiConverterTypeMobileDiscoverySource.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
@@ -9609,6 +9614,7 @@ public object FfiConverterTypeMobileDeviceItem: FfiConverterRustBuffer<MobileDev
             FfiConverterTypeMobileDeviceOs.allocationSize(value.`os`) +
             FfiConverterTypeMobileDeviceStatus.allocationSize(value.`status`) +
             FfiConverterTypeMobileDiscoverySource.allocationSize(value.`discoverySource`) +
+            FfiConverterBoolean.allocationSize(value.`accountOwned`) +
             FfiConverterBoolean.allocationSize(value.`favorite`) +
             FfiConverterSequenceString.allocationSize(value.`lanAddresses`) +
             FfiConverterOptionalString.allocationSize(value.`relayUrl`) +
@@ -9628,6 +9634,7 @@ public object FfiConverterTypeMobileDeviceItem: FfiConverterRustBuffer<MobileDev
             FfiConverterTypeMobileDeviceOs.write(value.`os`, buf)
             FfiConverterTypeMobileDeviceStatus.write(value.`status`, buf)
             FfiConverterTypeMobileDiscoverySource.write(value.`discoverySource`, buf)
+            FfiConverterBoolean.write(value.`accountOwned`, buf)
             FfiConverterBoolean.write(value.`favorite`, buf)
             FfiConverterSequenceString.write(value.`lanAddresses`, buf)
             FfiConverterOptionalString.write(value.`relayUrl`, buf)
@@ -10262,6 +10269,77 @@ public object FfiConverterTypeMobileLocalPortCheck: FfiConverterRustBuffer<Mobil
             FfiConverterBoolean.write(value.`available`, buf)
             FfiConverterInt.write(value.`suggestedPort`, buf)
             FfiConverterOptionalString.write(value.`reason`, buf)
+    }
+}
+
+
+
+/**
+ * 登出三段结果：本地清理、远端免密解绑与令牌注销分别返回，失败不得被丢弃或假报成功。
+ */
+data class MobileLogoutResult (
+    var `localCleared`: kotlin.Boolean
+    , 
+    var `localError`: kotlin.String?
+    , 
+    var `remoteUnbindAttempted`: kotlin.Boolean
+    , 
+    var `remoteUnbindSucceeded`: kotlin.Boolean
+    , 
+    var `remoteUnbindError`: kotlin.String?
+    , 
+    var `tokenLogoutAttempted`: kotlin.Boolean
+    , 
+    var `tokenLogoutSucceeded`: kotlin.Boolean
+    , 
+    var `tokenLogoutError`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileLogoutResult: FfiConverterRustBuffer<MobileLogoutResult> {
+    override fun read(buf: ByteBuffer): MobileLogoutResult {
+        return MobileLogoutResult(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileLogoutResult) = (
+            FfiConverterBoolean.allocationSize(value.`localCleared`) +
+            FfiConverterOptionalString.allocationSize(value.`localError`) +
+            FfiConverterBoolean.allocationSize(value.`remoteUnbindAttempted`) +
+            FfiConverterBoolean.allocationSize(value.`remoteUnbindSucceeded`) +
+            FfiConverterOptionalString.allocationSize(value.`remoteUnbindError`) +
+            FfiConverterBoolean.allocationSize(value.`tokenLogoutAttempted`) +
+            FfiConverterBoolean.allocationSize(value.`tokenLogoutSucceeded`) +
+            FfiConverterOptionalString.allocationSize(value.`tokenLogoutError`)
+    )
+
+    override fun write(value: MobileLogoutResult, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`localCleared`, buf)
+            FfiConverterOptionalString.write(value.`localError`, buf)
+            FfiConverterBoolean.write(value.`remoteUnbindAttempted`, buf)
+            FfiConverterBoolean.write(value.`remoteUnbindSucceeded`, buf)
+            FfiConverterOptionalString.write(value.`remoteUnbindError`, buf)
+            FfiConverterBoolean.write(value.`tokenLogoutAttempted`, buf)
+            FfiConverterBoolean.write(value.`tokenLogoutSucceeded`, buf)
+            FfiConverterOptionalString.write(value.`tokenLogoutError`, buf)
     }
 }
 

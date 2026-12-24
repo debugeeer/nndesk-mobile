@@ -9,6 +9,9 @@ internal const val WOL_PORT_RANGE_ERROR = "端口需为 1–65535 之间的整�
 internal fun defaultWolPortDraft(port: Int?): String =
     port?.takeIf { it in 1..65535 }?.toString() ?: WOL_DEFAULT_PORT.toString()
 
-/** 严格解析 UDP 端口草稿，仅接受 `1..65535` 的十进制整数。 */
-internal fun parseWolPortDraft(raw: String): Int? =
-    raw.trim().toIntOrNull()?.takeIf { it in 1..65535 }
+/** 解析 UDP 端口草稿：留空沿用产品默认 9，其他内容必须为 `1..65535` 的十进制整数。 */
+internal fun parseWolPortDraft(raw: String): Int? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return WOL_DEFAULT_PORT
+    return trimmed.toIntOrNull()?.takeIf { it in 1..65535 }
+}

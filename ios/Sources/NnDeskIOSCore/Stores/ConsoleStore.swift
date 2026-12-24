@@ -1,6 +1,7 @@
 // @author kongweiguang
 
 import Foundation
+import NnDeskMobileCore
 import Observation
 
 /// 三栏主控台（设备列表、独立设备详情与快速启动、远程协助口令拆填、自建服账号与设置）状态容器。
@@ -60,7 +61,7 @@ public final class ConsoleStore {
                 deviceSnapshotGeneration &+= 1
                 // 立即剔除上一账号的远端设备与「更多」远端主控，等待异步快照回填新账号数据，
                 // 防止切换/登出/401 期间残留他人主机或仍让旧弹窗可交互。
-                devices = devices.filter { $0.discoverySource == .lanMdns }
+                devices = devices.filter { $0.discoverySource != .accountSync }
                 let localOnly = moreDevices.filter(\.isLocal)
                 if localOnly != moreDevices {
                     moreDevices = localOnly
@@ -303,16 +304,18 @@ public final class ConsoleStore {
         }
     }
 
-    /// 识别 401/认证失效：刷新账号快照、清除旧账号主机与远端「更多」投影并发布重新登录提示。
+    /// 仅在结构化账号认证错误且内核最新状态确实已登出时清理会话，PIN/密码错误不得触发。
     @discardableResult
     func handleSessionAuthFailureIfNeeded(_ error: any Error, expectedIdentity: AccountIdentity) async -> Bool {
-        guard account.signedIn,
+        guard let backend,
+              account.signedIn,
               AccountIdentity(account) == expectedIdentity,
               isSessionExpiredError(error) else { return false }
+        let latestAccount = backend.accountSnapshot()
+        guard !latestAccount.signedIn else { return false }
         deviceSnapshotGeneration &+= 1
-        let latestAccount = backend?.accountSnapshot() ?? AccountSnapshot()
         account = latestAccount
-        devices = devices.filter { $0.discoverySource == .lanMdns }
+        devices = devices.filter { $0.discoverySource != .accountSync }
         moreDevices = moreDevices.filter(\.isLocal)
         reconcileSelectedDeviceInfo()
         let notice = "登录已过期，请重新登录"
@@ -321,16 +324,11 @@ public final class ConsoleStore {
         return true
     }
 
-    /// 统一识别后端 401 / 会话失效错误（含 Mock 文本错误与结构化 `MobileError.AuthFailed`）。
+    /// 只接受 UniFFI 的结构化账号认证错误；是否过期还必须由最新内核登录态再次确认。
     private func isSessionExpiredError(_ error: any Error) -> Bool {
-        if DeviceAuthorization.isAuthenticationFailure(error) { return true }
-        let message = LiveRustTypeMappers.describeError(error).lowercased()
-        return message.contains("401")
-            || message.contains("unauthorized")
-            || message.contains("登录已过期")
-            || message.contains("登录失效")
-            || message.contains("会话已过期")
-            || message.contains("session expired")
+        guard let mobileError = error as? MobileError else { return false }
+        if case .AuthFailed = mobileError { return true }
+        return false
     }
 
     /// 刷新「更多」只读设备投影；账号切换/登出时失败也剔除旧账号远端条目，避免残留他人设备。
@@ -370,7 +368,6 @@ public final class ConsoleStore {
     @discardableResult
     func handleMutationError(_ error: any Error, expectedIdentity: AccountIdentity) async -> Bool {
         if await handleSessionAuthFailureIfNeeded(error, expectedIdentity: expectedIdentity) { return true }
-        if isSessionExpiredError(error) { return true }
         onToast?(LiveRustTypeMappers.describeError(error), .error)
         return false
     }
@@ -468,6 +465,7 @@ public final class ConsoleStore {
         let identity = AccountIdentity(account)
         do {
             let canonical = try await backend.renameLocalDevice(newName: normalized)
+            deviceSnapshotGeneration &+= 1
             var nextSettings = settings
             nextSettings.deviceName = canonical
             settings = nextSettings
@@ -536,6 +534,7 @@ public final class ConsoleStore {
         do {
             let removed = try await backend.deleteDevice(deviceId: deviceId)
             if removed {
+                deviceSnapshotGeneration &+= 1
                 devices.removeAll { $0.deviceId == deviceId }
                 onToast?("已从设备列表移除", .info)
             }
@@ -690,6 +689,8 @@ public final class ConsoleStore {
     }
 
     func replaceDeviceInList(_ updated: DeviceItem) {
+        // 写成功后使此前在途读取失效，避免旧快照回滚刚提交的改名/收藏/WoL 结果。
+        deviceSnapshotGeneration &+= 1
         if let idx = devices.firstIndex(where: { $0.deviceId == updated.deviceId }) {
             devices[idx] = updated
         }

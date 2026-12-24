@@ -86,7 +86,10 @@ class RustSessionTerminalReconnectTest {
                 FakeCoreSession(
                     handle = 100L + sessions.size + 1,
                     authKind = MobileAuthKind.UNATTENDED_PASSWORD,
-                ).also { sessions += it }
+                ).apply {
+                    sessionListener = listener
+                    sessions += this
+                }
             },
             attachVideoSurfaceFn = { _, _, _, _ -> 1L },
             detachVideoSurfaceFn = { handle, _ -> detachedHandles += handle },
@@ -109,10 +112,15 @@ class RustSessionTerminalReconnectTest {
 
             // 1. 推送 FAILED 终态快照 -> 立即按已挂载代次解绑 Surface、销毁死句柄，activeNativeHandle 归零，前台服务下线
             firstListener.onSessionSnapshotChanged(
-                sampleSnapshot(MobileSessionPhase.FAILED).copy(authKind = MobileAuthKind.UNATTENDED_PASSWORD),
+                sampleSnapshot(MobileSessionPhase.FAILED, lastError = "远端失败：连接已拒绝")
+                    .copy(authKind = MobileAuthKind.UNATTENDED_PASSWORD),
             )
             waitUntil { firstSession.closedCount.get() == 1 && firstSession.disconnectReasons.contains("terminal_failed") }
             assertEquals(SessionLifecyclePhase.FAILED, adapter.state.value.phase)
+            assertEquals("远端失败：连接已拒绝", adapter.state.value.errorMessage)
+            firstListener.onSessionError("retire cleanup must not replace the failure")
+            assertEquals("远端失败：连接已拒绝", adapter.state.value.errorMessage)
+            assertNull(adapter.state.value.bannerMessage)
             assertNull(adapter.activeNativeHandleOrNull())
             assertTrue(detachedHandles.contains(101L))
             assertEquals(false, fgStates.last())
@@ -1131,6 +1139,7 @@ class RustSessionTerminalReconnectTest {
         @Volatile var failMic = false
         @Volatile var failRetryVideo = false
         @Volatile var failHostMute = false
+        @Volatile var sessionListener: MobileSessionListener? = null
         @Volatile var snapshotProvider: (() -> MobileSessionSnapshot)? = null
         @Volatile var reconnectSnapshotProvider: (() -> MobileSessionSnapshot)? = null
 
@@ -1144,7 +1153,11 @@ class RustSessionTerminalReconnectTest {
             return reconnectSnapshotProvider?.invoke()
                 ?: sampleSnapshot(MobileSessionPhase.STREAMING).copy(authKind = authKind)
         }
-        override suspend fun disconnect(reason: String) { disconnectReasons += reason }
+        override suspend fun disconnect(reason: String) {
+            disconnectReasons += reason
+            // 模拟 Rust disconnect 同步推送 CLOSED，验证终态回收监听器已退役。
+            sessionListener?.onSessionSnapshotChanged(sampleSnapshot(MobileSessionPhase.CLOSED))
+        }
         override fun close() { closedCount.incrementAndGet() }
         override suspend fun requestInputElevation() { elevationCalls.incrementAndGet() }
         override suspend fun setMobileWindowFit(enabled: Boolean, canvasWidthPt: Int, canvasHeightPt: Int, devicePixelRatioX100: Int, isTablet: Boolean) {

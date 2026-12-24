@@ -158,6 +158,8 @@ impl MobileCoreRuntime {
         let bg_rt = Arc::clone(&runtime);
         let dev_name = app_settings.device_name;
         tokio_rt.spawn(async move {
+            // 恢复旧会话也纳入同一生命周期串行边界，避免启动任务与用户登录/登出交叉注册。
+            let _lifecycle = bg_rt.account.lifecycle_lock.lock().await;
             if bg_rt.account.restore_and_verify_saved_session().await {
                 bg_rt.reapply_custom_relay_if_needed().await;
                 let local_addr = bg_rt.transport_hub.local_peer_address();

@@ -352,15 +352,24 @@ fun ProfileSettingsTabScreen(
                 },
                 singleLine = true,
                 enabled = !localNameForm.submitting,
-                isError = localNameForm.errorMessage != null,
+                isError = localNameForm.displayError != null,
                 label = { Text("设备名称") },
                 placeholder = { Text("输入便于识别的手机名称") },
                 textStyle = NnDeskTheme.typography.body.copy(color = colors.foreground),
                 modifier = Modifier.fillMaxWidth(),
             )
-            if (!localNameForm.errorMessage.isNullOrBlank()) {
+            Text(
+                text = "去除首尾空白后需为 1–64 个字符 · ${localNameForm.characterCount}/${LocalDeviceNameFormState.MAX_LENGTH}",
+                style = NnDeskTheme.typography.xs,
+                color = if (localNameForm.characterCount > LocalDeviceNameFormState.MAX_LENGTH) {
+                    colors.danger
+                } else {
+                    colors.muted
+                },
+            )
+            if (!localNameForm.displayError.isNullOrBlank()) {
                 Text(
-                    text = localNameForm.errorMessage.orEmpty(),
+                    text = localNameForm.displayError.orEmpty(),
                     style = NnDeskTheme.typography.xs,
                     color = colors.danger,
                 )

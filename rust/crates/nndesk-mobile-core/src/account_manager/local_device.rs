@@ -12,7 +12,7 @@ use nndesk_application::{
 };
 use nndesk_infrastructure::TomlSettingsStore;
 
-use super::MobileAccountManager;
+use super::{AccountIdentityState, AccountOperationContext, MobileAccountManager};
 use crate::{error::MobileError, server_client::PatchMobileDeviceRequest};
 
 /// 本地设备名称持久化端口：隔离账号层与 `MobileCoreRuntime` 的 TOML 设置缓存，便于测试注入。
@@ -86,13 +86,16 @@ impl LocalDeviceNameStore for RuntimeLocalDeviceNameStore {
     }
 }
 
-/// 校验显式重命名的本机设备名：去除首尾空白、拒绝空串并截断至 64 字符上限。
+/// 校验显式重命名的本机设备名：去除首尾空白，拒绝空串和超过 64 字符的输入。
 pub(crate) fn normalize_required_local_device_name(raw: &str) -> Result<String, MobileError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(MobileError::invalid_arg("本机设备名称不能为空"));
     }
-    Ok(trimmed.chars().take(64).collect())
+    if trimmed.chars().count() > 64 {
+        return Err(MobileError::invalid_arg("本机设备名称不能超过 64 个字符"));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// 服务端权威名称仅在非空且非占位名（UUID/短码/默认占位）时允许回拉，防止占位值污染本地设置。
@@ -121,69 +124,76 @@ impl MobileAccountManager {
         }
     }
 
-    /// 重命名本机移动设备：已登录时严格服务端优先，成功且会话代次未变后才更新本地设置。
-    ///
-    /// 设计原因与约束：
-    /// - 在 `sync_lock` 内捕获会话与代次，PATCH 期间若发生登出或新登录则丢弃过期结果，绝不写入本地设置；
-    /// - 401 立即触发会话失效清理，其他错误（含旧版服务端不支持主控 PATCH 的 404）原样返回且保留旧本地名称；
-    /// - 未登录时仅持久化本地名称，不伪造服务端状态。
+    /// 在操作入口捕获本机改名上下文，之后等待锁、PATCH 和本地持久化都使用同一会话。
     pub async fn rename_local_device(&self, new_name: String) -> Result<String, MobileError> {
         let clean_name = normalize_required_local_device_name(&new_name)?;
+        let context = self.capture_operation_context().await;
+        self.rename_local_device_with_context(clean_name, &context)
+            .await
+    }
+
+    /// 已捕获上下文的本机改名实现；取锁后双重校验，Pending 身份绝不回退本地写分支。
+    pub(crate) async fn rename_local_device_with_context(
+        &self,
+        clean_name: String,
+        context: &AccountOperationContext,
+    ) -> Result<String, MobileError> {
         let _sync = self.sync_lock.lock().await;
-        let generation = self.current_generation();
-        let session = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.session.clone()
-        };
-        if let Some(session) = session {
-            let client = self.client_for_stored_account(&session);
-            let request = PatchMobileDeviceRequest {
-                name: Some(clean_name.clone()),
-                ..PatchMobileDeviceRequest::default()
-            };
-            let dto = match client
-                .patch_device(
-                    &session.server_url,
-                    &session.token,
-                    self.local_endpoint.as_str(),
-                    &request,
-                )
-                .await
-            {
-                Ok(dto) => dto,
-                Err(err) => {
-                    if matches!(err, MobileError::AuthFailed { .. }) {
-                        self.expire_session_if_token_matches(generation, &session.token)
-                            .await;
-                    }
-                    return Err(err);
-                }
-            };
-            let _op = self.session_op_lock.lock().await;
-            if self.current_generation() != generation {
-                return Err(MobileError::Cancelled {
-                    reason: "账号会话已切换或退出，已丢弃过期本机重命名结果".to_owned(),
-                });
+        self.ensure_operation_context_current(context).await?;
+        match &context.identity {
+            AccountIdentityState::PendingIdentityResolution => {
+                return Err(Self::pending_identity_error());
             }
-            let canonical = {
-                let server_name = dto.name.trim();
-                if server_name.is_empty() {
-                    clean_name
-                } else {
-                    server_name.chars().take(64).collect()
+            AccountIdentityState::SignedOut => {
+                let _op = self.session_op_lock.lock().await;
+                self.ensure_operation_context_current_locked(context)?;
+                self.persist_local_device_name(&clean_name).await?;
+                return Ok(clean_name);
+            }
+            AccountIdentityState::SignedIn(_) => {}
+        }
+
+        let session = context
+            .session
+            .clone()
+            .ok_or_else(|| MobileError::AuthFailed {
+                reason: "尚未登录自建服务器账号".to_string(),
+            })?;
+        let client = self.client_for_stored_account(&session);
+        let request = PatchMobileDeviceRequest {
+            name: Some(clean_name.clone()),
+            ..PatchMobileDeviceRequest::default()
+        };
+        let dto = match client
+            .patch_device(
+                &session.server_url,
+                &session.token,
+                self.local_endpoint.as_str(),
+                &request,
+            )
+            .await
+        {
+            Ok(dto) => dto,
+            Err(err) => {
+                if matches!(err, MobileError::AuthFailed { .. }) {
+                    self.expire_session_if_token_matches(context.generation, &session.token)
+                        .await;
                 }
-            };
-            self.persist_local_device_name(&canonical).await?;
-            return Ok(canonical);
-        }
+                return Err(err);
+            }
+        };
         let _op = self.session_op_lock.lock().await;
-        if self.current_generation() != generation {
-            return Err(MobileError::Cancelled {
-                reason: "账号会话已切换，已丢弃过期本机重命名结果".to_owned(),
-            });
-        }
-        self.persist_local_device_name(&clean_name).await?;
-        Ok(clean_name)
+        self.ensure_operation_context_current_locked(context)?;
+        let canonical = {
+            let server_name = dto.name.trim();
+            if server_name.is_empty() {
+                clean_name
+            } else {
+                server_name.chars().take(64).collect()
+            }
+        };
+        self.persist_local_device_name(&canonical).await?;
+        Ok(canonical)
     }
 }
 
@@ -192,7 +202,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_required_name_trims_rejects_blank_and_truncates_to_64_chars() {
+    fn normalize_required_name_trims_rejects_blank_and_over_64_chars() {
         assert_eq!(
             normalize_required_local_device_name("  My Phone  ").unwrap(),
             "My Phone"
@@ -201,9 +211,17 @@ mod tests {
             normalize_required_local_device_name("   "),
             Err(MobileError::InvalidArgument { .. })
         ));
-        let long = "机".repeat(80);
-        let normalized = normalize_required_local_device_name(&long).unwrap();
-        assert_eq!(normalized.chars().count(), 64);
+        assert_eq!(
+            normalize_required_local_device_name(&"机".repeat(64))
+                .unwrap()
+                .chars()
+                .count(),
+            64
+        );
+        assert!(matches!(
+            normalize_required_local_device_name(&"机".repeat(65)),
+            Err(MobileError::InvalidArgument { .. })
+        ));
     }
 
     #[test]

@@ -204,6 +204,17 @@ struct ErrorBody {
     retry_after_secs: Option<u64>,
 }
 
+/// 保留 reqwest 的超时分类，避免跨 FFI 只剩无法定位原因的笼统网络错误。
+fn map_request_error(err: reqwest::Error, action: &str) -> MobileError {
+    if err.is_timeout() {
+        MobileError::Timeout {
+            reason: format!("{action}超时：{err}"),
+        }
+    } else {
+        MobileError::network(format!("{action}失败：{err}"))
+    }
+}
+
 /// 面向自建 `nndesk-server` 的移动端异步 HTTP 客户端。
 #[derive(Clone)]
 pub struct MobileServerClient {
@@ -428,7 +439,7 @@ impl MobileServerClient {
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .send()
             .await
-            .map_err(|err| MobileError::network(format!("请求解绑设备失败：{err}")))?;
+            .map_err(|err| map_request_error(err, "请求解绑设备"))?;
         let status = resp.status();
         if status.is_success() || (not_found_is_success && status == StatusCode::NOT_FOUND) {
             return Ok(());
@@ -475,12 +486,12 @@ impl MobileServerClient {
         let resp = req
             .send()
             .await
-            .map_err(|err| MobileError::network(format!("无法连接自建服务器：{err}")))?;
+            .map_err(|err| map_request_error(err, "连接自建服务器"))?;
         let status = resp.status();
         let raw = resp
             .bytes()
             .await
-            .map_err(|err| MobileError::network(format!("读取服务器响应失败：{err}")))?;
+            .map_err(|err| map_request_error(err, "读取服务器响应"))?;
         if status.is_success() {
             serde_json::from_slice(&raw).map_err(|err| MobileError::Protocol {
                 reason: format!("解析服务器响应 JSON 失败：{err}"),

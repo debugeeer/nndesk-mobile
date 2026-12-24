@@ -220,6 +220,7 @@ public struct DeviceWolConfigSheet: View {
     @Binding public var macDraft: String
     @Binding public var broadcastDraft: String
     @Binding public var portDraft: String
+    @Binding public var portErrorMessage: String?
     public let onCancel: () -> Void
     public let onSave: () -> Void
 
@@ -228,12 +229,14 @@ public struct DeviceWolConfigSheet: View {
         macDraft: Binding<String>,
         broadcastDraft: Binding<String>,
         portDraft: Binding<String>,
+        portErrorMessage: Binding<String?>,
         onCancel: @escaping () -> Void,
         onSave: @escaping () -> Void
     ) {
         self._macDraft = macDraft
         self._broadcastDraft = broadcastDraft
         self._portDraft = portDraft
+        self._portErrorMessage = portErrorMessage
         self.onCancel = onCancel
         self.onSave = onSave
     }
@@ -267,7 +270,13 @@ public struct DeviceWolConfigSheet: View {
                         .background(fieldShape.fill(colors.surfaceSubtle))
                         .overlay(fieldShape.strokeBorder(colors.borderStrong, lineWidth: 1))
 
-                    TextField("端口", text: $portDraft)
+                    TextField("端口（留空默认 9）", text: Binding(
+                        get: { portDraft },
+                        set: { newValue in
+                            portDraft = newValue
+                            portErrorMessage = nil
+                        }
+                    ))
                         .font(.system(size: 13, design: .monospaced))
                         .keyboardType(.numberPad)
                         .foregroundStyle(colors.foreground)
@@ -275,6 +284,15 @@ public struct DeviceWolConfigSheet: View {
                         .frame(minWidth: 84, maxWidth: 84, minHeight: 48)
                         .background(fieldShape.fill(colors.surfaceSubtle))
                         .overlay(fieldShape.strokeBorder(colors.borderStrong, lineWidth: 1))
+                }
+
+                if let message = portErrorMessage, !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(colors.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityLabel("端口错误：\(message)")
                 }
 
                 PrimaryActionButton(title: "保存 WoL 配置", action: onSave)

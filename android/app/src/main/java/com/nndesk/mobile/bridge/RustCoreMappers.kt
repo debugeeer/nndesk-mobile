@@ -116,7 +116,7 @@ internal object RustCoreMappers {
             favorite = favorite,
             discoverySource = when (discoverySource) {
                 MobileDiscoverySource.SAVED ->
-                    if (sameAccountTrusted) DiscoverySourceUi.ACCOUNT_SYNC else DiscoverySourceUi.SAVED
+                    if (accountOwned) DiscoverySourceUi.ACCOUNT_SYNC else DiscoverySourceUi.SAVED
                 MobileDiscoverySource.LAN_MDNS -> DiscoverySourceUi.LAN_MDNS
                 MobileDiscoverySource.QUICK_ASSIST -> DiscoverySourceUi.QUICK_ASSIST
             },

@@ -321,13 +321,27 @@ public final class LiveRustMobileBackend: MobileBackendProtocol, @unchecked Send
         LiveRustTypeMappers.toDeviceItem(try await runtime.setDeviceFavorite(deviceId: deviceId, favorite: favorite))
     }
 
+    /// 在 UniFFI 边界前完成精确整数与业务范围双重校验，彻底消除 Int32 转换陷阱。
+    static func validatedCoreWolPort(_ port: Int?) throws -> Int32? {
+        guard let port else { return nil }
+        guard (1...65_535).contains(port), let exact = Int32(exactly: port) else {
+            throw NSError(
+                domain: "NnDeskIOSCore.WolPort",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "WoL 端口须在 1...65535 之间"]
+            )
+        }
+        return exact
+    }
+
     public func configureDeviceWol(deviceId: String, macAddress: String?, broadcastAddr: String?, port: Int?) async throws -> DeviceItem {
-        LiveRustTypeMappers.toDeviceItem(
+        let corePort = try Self.validatedCoreWolPort(port)
+        return LiveRustTypeMappers.toDeviceItem(
             try await runtime.configureDeviceWol(
                 deviceId: deviceId,
                 macAddress: macAddress,
                 broadcastAddr: broadcastAddr,
-                port: port.map(Int32.init)
+                port: corePort
             )
         )
     }
@@ -361,8 +375,8 @@ public final class LiveRustMobileBackend: MobileBackendProtocol, @unchecked Send
         )
     }
 
-    public func logoutAccount() async throws {
-        try await runtime.logoutAccount()
+    public func logoutAccount() async throws -> AccountLogoutResult {
+        LiveRustTypeMappers.toAccountLogoutResult(try await runtime.logoutAccount())
     }
 
     public func syncAccountDevices() async throws -> [DeviceItem] {

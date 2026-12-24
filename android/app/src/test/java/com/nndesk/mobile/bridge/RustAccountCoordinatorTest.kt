@@ -4,9 +4,11 @@ package com.nndesk.mobile.bridge
 import com.nndesk.mobile.core.MobileAccountSnapshot
 import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobileException
+import com.nndesk.mobile.core.MobileLogoutResult
 import com.nndesk.mobile.core.MobileServerProbe
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -162,6 +164,18 @@ class RustAccountCoordinatorTest {
         )
         var reloadCount = 0
         var lastBanner: Pair<String, Boolean>? = null
+        `when`(runtime.accountSnapshot()).thenReturn(
+            MobileAccountSnapshot(
+                false,
+                "",
+                "https://sync.example.com",
+                "未登录",
+                0,
+                null,
+                null,
+                null,
+            ),
+        )
         val job = SupervisorJob()
         val scope = CoroutineScope(job + Dispatchers.IO)
         val coordinator = RustAccountCoordinator(
@@ -173,13 +187,7 @@ class RustAccountCoordinatorTest {
             refreshMoreDevices = {},
             reloadSnapshotAwaitable = {
                 reloadCount += 1
-                state.update { cur ->
-                    cur.copy(
-                        devices = emptyList(),
-                        moreDevices = listOf(localInfo),
-                        account = AccountStateUi(serverUrl = cur.account.serverUrl),
-                    )
-                }
+                true
             },
         )
         try {
@@ -193,6 +201,171 @@ class RustAccountCoordinatorTest {
             assertEquals(SESSION_EXPIRED_NOTICE, state.value.account.errorMessage)
             assertEquals(SESSION_EXPIRED_NOTICE to true, lastBanner)
         } finally {
+            scope.cancel()
+        }
+    }
+
+    /** 服务端同步成功不等于本地列表刷新成功，两种结果必须分别提示。 */
+    @Test
+    fun `manual sync distinguishes server success from local reload failure`() = runBlocking {
+        val runtime = mock(MobileCoreRuntime::class.java)
+        doAnswer { emptyList<com.nndesk.mobile.core.MobileDeviceItem>() }
+            .`when`(runtime).syncAccountDevices()
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://sync.example.com",
+                    username = "kong",
+                    syncing = true,
+                ),
+            ),
+        )
+        var lastBanner: Pair<String, Boolean>? = null
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val coordinator = RustAccountCoordinator(
+            runtime = runtime,
+            scope = scope,
+            state = state,
+            reloadSnapshot = {},
+            emitBanner = { message, isError -> lastBanner = message to isError },
+            reloadSnapshotAwaitable = { false },
+        )
+        try {
+            coordinator.syncAccountDevices()
+            job.children.toList().joinAll()
+            val expected = "服务端同步完成，但本地列表刷新失败，请稍后重试"
+            assertEquals(expected to true, lastBanner)
+            assertEquals(expected, state.value.account.errorMessage)
+            assertFalse(state.value.account.syncing)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /** 远端失败时保留本机退出事实，同时明确显示免密信任与令牌尚未确认。 */
+    @Test
+    fun `logout warning preserves local exit and unconfirmed remote revocation`() = runBlocking {
+        val runtime = mock(MobileCoreRuntime::class.java)
+        val result = MobileLogoutResult(
+            localCleared = true,
+            localError = null,
+            remoteUnbindAttempted = true,
+            remoteUnbindSucceeded = false,
+            remoteUnbindError = "DELETE 500",
+            tokenLogoutAttempted = true,
+            tokenLogoutSucceeded = false,
+            tokenLogoutError = "offline",
+        )
+        doAnswer { result }.`when`(runtime).logoutAccount()
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://sync.example.com",
+                    username = "kong",
+                ),
+            ),
+        )
+        var lastBanner: Pair<String, Boolean>? = null
+        var invalidated = 0
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val coordinator = RustAccountCoordinator(
+            runtime = runtime,
+            scope = scope,
+            state = state,
+            reloadSnapshot = {},
+            emitBanner = { message, isError -> lastBanner = message to isError },
+            onAccountSessionChanged = { invalidated += 1 },
+            reloadSnapshotAwaitable = { true },
+        )
+        try {
+            coordinator.logoutAccount()
+            job.children.toList().joinAll()
+            val message = lastBanner?.first.orEmpty()
+            assertEquals(1, invalidated)
+            assertEquals(true, lastBanner?.second)
+            assertTrue(message.startsWith("本机已退出，远端免密信任撤销尚未确认"))
+            assertTrue(message.contains("远端令牌注销尚未确认"))
+            assertTrue(message.contains("DELETE 500"))
+            assertEquals(message, state.value.account.errorMessage)
+            assertFalse(message.contains("已从服务端解绑"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /** 旧 401 在补载期间遇到新登录时，不得回写旧错误或覆盖新登录横幅。 */
+    @Test
+    fun `stale manual sync 401 does not overwrite newer login banner`() = runBlocking {
+        val runtime = mock(MobileCoreRuntime::class.java)
+        doAnswer { throw MobileException.AuthFailed("Account A 401") }
+            .`when`(runtime).syncAccountDevices()
+        `when`(runtime.accountSnapshot()).thenReturn(
+            MobileAccountSnapshot(
+                false,
+                "",
+                "https://account-a.example.com",
+                "未登录",
+                0,
+                null,
+                null,
+                null,
+            ),
+        )
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://account-a.example.com",
+                    username = "account-a",
+                ),
+            ),
+        )
+        val reloadStarted = CompletableDeferred<Unit>()
+        val releaseReload = CompletableDeferred<Unit>()
+        var lastBanner: Pair<String, Boolean>? = null
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val coordinator = RustAccountCoordinator(
+            runtime = runtime,
+            scope = scope,
+            state = state,
+            reloadSnapshot = {},
+            emitBanner = { message, isError -> lastBanner = message to isError },
+            reloadSnapshotAwaitable = {
+                reloadStarted.complete(Unit)
+                releaseReload.await()
+                true
+            },
+        )
+        try {
+            coordinator.syncAccountDevices()
+            reloadStarted.await()
+            state.update { current ->
+                current.copy(
+                    account = AccountStateUi(
+                        loggedIn = true,
+                        serverUrl = "https://account-b.example.com",
+                        username = "account-b",
+                        registration = current.account.registration.copy(
+                            generation = current.account.registration.generation + 1,
+                        ),
+                    ),
+                    bannerMessage = "登录成功",
+                    bannerIsError = false,
+                )
+            }
+            releaseReload.complete(Unit)
+            job.children.toList().joinAll()
+
+            assertEquals("account-b", state.value.account.username)
+            assertEquals("登录成功", state.value.bannerMessage)
+            assertEquals(null, lastBanner)
+        } finally {
+            releaseReload.complete(Unit)
             scope.cancel()
         }
     }

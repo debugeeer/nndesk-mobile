@@ -29,6 +29,7 @@ public struct DeviceDetailView: View {
     @State private var wolMacDraft: String = ""
     @State private var wolBroadcastDraft: String = ""
     @State private var wolPortDraft: String = "9"
+    @State private var wolPortErrorMessage: String?
 
     public init(container: AppContainer, deviceId: String) {
         self.container = container
@@ -67,6 +68,7 @@ public struct DeviceDetailView: View {
         wolMacDraft = ""
         wolBroadcastDraft = ""
         wolPortDraft = "9"
+        wolPortErrorMessage = nil
     }
 
     /// 全部远端操作复用同设备授权，离线仍能管理本地路径。
@@ -216,7 +218,8 @@ public struct DeviceDetailView: View {
             DeviceCredentialPromptSheet(
                 deviceName: device.name,
                 pendingAction: authAction,
-                legacyServerMode: consoleStore.account.isLegacyServerMode && device.discoverySource == .saved,
+                legacyServerMode: consoleStore.account.isLegacyServerMode &&
+                    (device.discoverySource == .saved || device.discoverySource == .accountSync),
                 credentialDraft: $credentialDraft,
                 onCancel: { pendingAuthAction = nil },
                 onConfirm: { enteredCredential in
@@ -233,11 +236,17 @@ public struct DeviceDetailView: View {
                 macDraft: $wolMacDraft,
                 broadcastDraft: $wolBroadcastDraft,
                 portDraft: $wolPortDraft,
+                portErrorMessage: $wolPortErrorMessage,
                 onCancel: { showWolSheet = false },
                 onSave: {
                     let macVal = wolMacDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     let bcastVal = wolBroadcastDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let portVal = Int(wolPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 9
+                    let validation = WolPortValidator.validate(draft: wolPortDraft)
+                    guard validation.isValid, let portVal = validation.port else {
+                        wolPortErrorMessage = validation.errorMessage ?? WolPortValidator.rangeError
+                        return
+                    }
+                    wolPortErrorMessage = nil
                     Task {
                         let ok = await consoleStore.configureWol(
                             deviceId: device.deviceId,
@@ -280,7 +289,11 @@ public struct DeviceDetailView: View {
                 }
             }
         } message: {
-            Text("删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。")
+            if device.discoverySource == .accountSync {
+                Text("删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。")
+            } else {
+                Text("仅从本机保存的设备列表移除，不会解绑服务端账号或目标电脑；之后仍可通过局域网发现或重新添加。")
+            }
         }
     }
 
@@ -413,7 +426,8 @@ public struct DeviceDetailView: View {
     private func prepareWolSheet(for device: DeviceItem) {
         wolMacDraft = device.wolMac ?? ""
         wolBroadcastDraft = device.wolBroadcast ?? ""
-        wolPortDraft = String(device.wolPort ?? 9)
+        wolPortDraft = String(device.wolPort ?? WolPortValidator.defaultPort)
+        wolPortErrorMessage = nil
         showWolSheet = true
     }
 

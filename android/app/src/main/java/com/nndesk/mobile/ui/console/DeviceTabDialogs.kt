@@ -105,6 +105,7 @@ internal fun WolConfigurationDialog(
                         onDraftEdited()
                     },
                     singleLine = true,
+                    enabled = !submitting,
                     label = { Text("网卡 MAC 地址") },
                     placeholder = { Text("AA:BB:CC:DD:EE:FF") },
                     textStyle = NnDeskTheme.typography.monoSm.copy(color = colors.foreground),
@@ -117,6 +118,7 @@ internal fun WolConfigurationDialog(
                         onDraftEdited()
                     },
                     singleLine = true,
+                    enabled = !submitting,
                     label = { Text("广播地址") },
                     placeholder = { Text("255.255.255.255") },
                     textStyle = NnDeskTheme.typography.monoSm.copy(color = colors.foreground),
@@ -132,7 +134,7 @@ internal fun WolConfigurationDialog(
                     singleLine = true,
                     enabled = !submitting,
                     isError = portLocalError != null,
-                    label = { Text("UDP 端口") },
+                    label = { Text("UDP 端口（留空默认 9）") },
                     placeholder = { Text(WOL_DEFAULT_PORT.toString()) },
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Number,

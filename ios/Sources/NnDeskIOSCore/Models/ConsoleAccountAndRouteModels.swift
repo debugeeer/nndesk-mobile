@@ -161,6 +161,64 @@ public struct AccountSnapshot: Equatable, Sendable {
     }
 }
 
+/// 登出三段结果：本地清理、远端免密解绑与令牌注销分别建模，失败不得被假报为成功。
+public struct AccountLogoutResult: Equatable, Sendable {
+    public let localCleared: Bool
+    public let localError: String?
+    public let remoteUnbindAttempted: Bool
+    public let remoteUnbindSucceeded: Bool
+    public let remoteUnbindError: String?
+    public let tokenLogoutAttempted: Bool
+    public let tokenLogoutSucceeded: Bool
+    public let tokenLogoutError: String?
+
+    public init(
+        localCleared: Bool = true,
+        localError: String? = nil,
+        remoteUnbindAttempted: Bool = false,
+        remoteUnbindSucceeded: Bool = false,
+        remoteUnbindError: String? = nil,
+        tokenLogoutAttempted: Bool = false,
+        tokenLogoutSucceeded: Bool = false,
+        tokenLogoutError: String? = nil
+    ) {
+        self.localCleared = localCleared
+        self.localError = localError
+        self.remoteUnbindAttempted = remoteUnbindAttempted
+        self.remoteUnbindSucceeded = remoteUnbindSucceeded
+        self.remoteUnbindError = remoteUnbindError
+        self.tokenLogoutAttempted = tokenLogoutAttempted
+        self.tokenLogoutSucceeded = tokenLogoutSucceeded
+        self.tokenLogoutError = tokenLogoutError
+    }
+
+    /// 任一步骤未确认时返回准确警告；本机内存会话已经退出，但不假报远端已解绑。
+    public var errorMessage: String? {
+        var warnings: [String] = []
+        if !localCleared { warnings.append("本地凭据或缓存清理尚未确认") }
+        if remoteUnbindAttempted && !remoteUnbindSucceeded {
+            warnings.append("远端免密信任撤销尚未确认")
+        }
+        if tokenLogoutAttempted && !tokenLogoutSucceeded {
+            warnings.append("远端令牌注销尚未确认")
+        }
+        guard !warnings.isEmpty else { return nil }
+        let details = [localError, remoteUnbindError, tokenLogoutError]
+            .compactMap { $0 }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "；")
+        let suffix = details.isEmpty ? "" : "（\(details)）"
+        return "本机已退出，\(warnings.joined(separator: "；"))\(suffix)"
+    }
+
+    /// 全部需要执行的步骤均确认时使用的成功文案。
+    public var successMessage: String {
+        remoteUnbindAttempted
+            ? "已退出登录，本机免密信任已从服务端解绑且令牌已注销"
+            : "已退出登录"
+    }
+}
+
 /// 「我的」页面可持久化偏好设置模型。
 public struct AppPreferences: Equatable, Codable, Sendable {
     public var deviceName: String

@@ -252,7 +252,7 @@ public protocol MobileBackendProtocol: Sendable {
     func probeServer(serverUrl: String) async throws -> ServerProbeSnapshot
     func loginAccount(serverUrl: String, username: String, password: String) async throws -> AccountSnapshot
     func registerAccount(serverUrl: String, username: String, password: String, inviteCode: String?) async throws -> AccountSnapshot
-    func logoutAccount() async throws
+    func logoutAccount() async throws -> AccountLogoutResult
     func syncAccountDevices() async throws -> [DeviceItem]
     func refreshAccountHeartbeatAndDevices() async throws -> [DeviceItem]
     func accountSnapshot() -> AccountSnapshot

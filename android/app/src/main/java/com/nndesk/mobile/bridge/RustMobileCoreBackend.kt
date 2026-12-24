@@ -59,8 +59,11 @@ class RustMobileCoreBackend(
     /** 前台心跳同步单次并发闸门，避免恢复回调与 30s 定时器叠加请求。 */
     private val heartbeatSyncInFlight = AtomicBoolean(false)
 
-    /** 账号会话切换代次；登录、注册、退出成功后递增，使跨挂起的旧快照失效。 */
+    /** 账号会话切换代次；登录、注册、退出及确认 401 后递增，使跨挂起的旧快照失效。 */
     private val snapshotEpoch = AtomicLong(0L)
+
+    /** 快照请求序号；即使 epoch 相同，也只允许最新请求提交，防止同代次旧读取倒序覆盖。 */
+    private val snapshotRequestSequence = AtomicLong(0L)
 
     /** 首次启动默认名称仅用于内核初始配置与空白兜底，不参与后续偏好保存覆盖。 */
     private val initialFallbackDeviceName =
@@ -98,16 +101,23 @@ class RustMobileCoreBackend(
             ),
         )
         state = _state.asStateFlow()
-        sessionExpiryHandler = AccountSessionExpiryHandler(_state) {
-            reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
-        }
+        sessionExpiryHandler = AccountSessionExpiryHandler(
+            state = _state,
+            readAccountSnapshot = {
+                runtime.accountSnapshot().toUiAccount(_state.value.account)
+            },
+            onSessionInvalidated = ::invalidateSnapshotReaders,
+            reloadLocalDevices = {
+                reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
+            },
+        )
         accountCoordinator = RustAccountCoordinator(
             runtime = runtime,
             scope = scope,
             state = _state,
             reloadSnapshot = ::reloadSnapshotFromCore,
             emitBanner = ::emitBanner,
-            onAccountSessionChanged = { snapshotEpoch.incrementAndGet() },
+            onAccountSessionChanged = ::invalidateSnapshotReaders,
             refreshMoreDevices = ::refreshMoreDevicesNow,
             reloadSnapshotAwaitable = { autoSelect ->
                 reloadSnapshotNow(autoSelectFirstOnline = autoSelect)
@@ -164,11 +174,7 @@ class RustMobileCoreBackend(
             } else {
                 null
             }
-            if (syncError != null && isSessionAuthFailure(syncError)) {
-                reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
-                // 刷新期间可能已完成新账号登录，仅当权威快照仍未登录时才落过期态。
-                _state.applySessionExpiredNoticeIfSignedOut()
-            } else {
+            if (syncError == null || !sessionExpiryHandler.handleSyncFailure(syncError)) {
                 reloadSnapshotNow(autoSelectFirstOnline = false)
             }
             _state.update { it.copy(refreshingDevices = false) }
@@ -574,8 +580,9 @@ class RustMobileCoreBackend(
         autoSelectFirstOnline: Boolean,
         silentFailure: Boolean = false,
     ): Boolean {
-        // 必须在首次挂起前捕获代次；账号切换成功会递增该代次。
+        // 必须在首次挂起前捕获代次并领取请求序号；账号切换或 401 会同时使二者失效。
         val startEpoch = snapshotEpoch.get()
+        val startRequest = snapshotRequestSequence.incrementAndGet()
         return runCatching {
             val activeEp = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }?.endpointId
             // 协程内走 Tokio Reactor 异步快照，避免在宿主线程 block_on 阻塞 SQLite/LAN 发现。
@@ -597,7 +604,12 @@ class RustMobileCoreBackend(
             _state.update { cur ->
                 // update 可能因 CAS 重试而多次执行，每次都要重新核对代次并重置结果。
                 committed = false
-                cur.commitSnapshotIfEpochCurrent(startEpoch, snapshotEpoch.get()) {
+                cur.commitSnapshotIfEpochCurrent(
+                    startEpoch = startEpoch,
+                    currentEpoch = snapshotEpoch.get(),
+                    startRequest = startRequest,
+                    currentRequest = snapshotRequestSequence.get(),
+                ) {
                     committed = true
                     val liveSession = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }
                     val nextExpanded = if (
@@ -631,15 +643,26 @@ class RustMobileCoreBackend(
                 Log.w("NnDeskCore", "silent reloadSnapshotNow failed: ${readableError(err)}")
             } else {
                 Log.e("NnDeskCore", "reloadSnapshotNow failed", err)
-                _state.update {
-                    it.copy(
-                        refreshingDevices = false,
-                        bannerMessage = "同步本地设备与账号状态失败：${readableError(err)}",
-                        bannerIsError = true,
-                    )
+                _state.update { current ->
+                    if (current.account.errorMessage == SESSION_EXPIRED_NOTICE) {
+                        // 设备库补载失败不得覆盖已经确认的 401 清理与重新登录提示。
+                        current.copy(refreshingDevices = false)
+                    } else {
+                        current.copy(
+                            refreshingDevices = false,
+                            bannerMessage = "同步本地设备与账号状态失败：${readableError(err)}",
+                            bannerIsError = true,
+                        )
+                    }
                 }
             }
         }.getOrDefault(false)
+    }
+
+    /** 原子失效所有尚未提交的快照读取；只操作原子计数，不持有状态锁或调用内核。 */
+    private fun invalidateSnapshotReaders() {
+        snapshotEpoch.incrementAndGet()
+        snapshotRequestSequence.incrementAndGet()
     }
 
     private fun emitBanner(message: String, isError: Boolean) {

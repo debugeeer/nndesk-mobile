@@ -109,7 +109,7 @@ enum LiveRustTypeMappers {
             shortEndpointId: item.shortEndpointId,
             os: toDeviceOs(item.os),
             status: toDeviceStatus(item.status),
-            discoverySource: toDiscoveryOrigin(item.discoverySource),
+            discoverySource: item.accountOwned ? .accountSync : toDiscoveryOrigin(item.discoverySource),
             favorite: item.favorite,
             lanAddresses: item.lanAddresses,
             relayUrl: item.relayUrl,
@@ -184,6 +184,20 @@ enum LiveRustTypeMappers {
             lastSyncedUnixSecs: a.lastSyncedUnixSecs,
             advertisedRelayUrl: a.advertisedRelayUrl,
             relayQuicPort: a.relayQuicPort.map(Int.init)
+        )
+    }
+
+    /// 保留本地、解绑与令牌三段状态，避免映射层重新推断远端是否成功。
+    static func toAccountLogoutResult(_ result: MobileLogoutResult) -> AccountLogoutResult {
+        AccountLogoutResult(
+            localCleared: result.localCleared,
+            localError: result.localError,
+            remoteUnbindAttempted: result.remoteUnbindAttempted,
+            remoteUnbindSucceeded: result.remoteUnbindSucceeded,
+            remoteUnbindError: result.remoteUnbindError,
+            tokenLogoutAttempted: result.tokenLogoutAttempted,
+            tokenLogoutSucceeded: result.tokenLogoutSucceeded,
+            tokenLogoutError: result.tokenLogoutError
         )
     }
 

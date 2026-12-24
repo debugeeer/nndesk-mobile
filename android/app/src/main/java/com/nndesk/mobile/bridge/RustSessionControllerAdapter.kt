@@ -332,7 +332,7 @@ internal class RustSessionControllerAdapter(
                 }
                 rememberConfirmedAuth(gen, snap)
                 if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) {
-                    onTerminalFailure(gen, session)
+                    onTerminalFailure(gen, session, listener)
                     return@onSuccess
                 }
                 val handle = runCatching { session.nativeHandle() }.getOrDefault(0L)
@@ -405,7 +405,13 @@ internal class RustSessionControllerAdapter(
      * 会话进入 `FAILED` 终态：仅当槽位仍持有 [failedSession] 时才原子摘除并销毁，
      * 防止校验通过后恰逢换代而误摘或误关新代次刚挂载的会话与前台服务。
      */
-    private fun onTerminalFailure(gen: Long, failedSession: MobileRemoteSessionInterface?) {
+    private fun onTerminalFailure(
+        gen: Long,
+        failedSession: MobileRemoteSessionInterface?,
+        listener: GenerationListener,
+    ) {
+        // 回收 disconnect 会同步推送 CLOSED；先原子退役监听器，避免回收回调覆盖 FAILED 和错误文案。
+        if (!listener.markRetired()) return
         val current = stateGate.stateIfLive(gen) ?: return
         current.errorMessage?.let { onConnectionFailure(IllegalStateException(it)) }
         timerJob?.cancel()
@@ -726,15 +732,20 @@ internal class RustSessionControllerAdapter(
      */
     private inner class GenerationListener(private val gen: Long) : MobileSessionListener {
         val sessionRef = AtomicReference<MobileRemoteSessionInterface?>(null)
+        private val retired = AtomicBoolean(false)
+
+        /** 终态回收前调用；只有首次退役的调用方允许继续清理，后续快照/错误/媒体回调全部拦截。 */
+        fun markRetired(): Boolean = retired.compareAndSet(false, true)
 
         override fun onSessionSnapshotChanged(snapshot: MobileSessionSnapshot) {
+            if (retired.get()) return
             if (!stateGate.updateIfLive(gen) { snapshot.mergeIntoUiState(it) }) {
                 onStaleResultDropped()
                 return
             }
             rememberConfirmedAuth(gen, snapshot)
             if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) {
-                onTerminalFailure(gen, sessionRef.get())
+                onTerminalFailure(gen, sessionRef.get(), this)
                 return
             }
             if (!stateGate.isLive(gen)) return
@@ -743,6 +754,7 @@ internal class RustSessionControllerAdapter(
         }
 
         override fun onVideoSizeChanged(displayId: Int, width: Int, height: Int) {
+            if (retired.get()) return
             if (width <= 0 || height <= 0) return
             stateGate.updateIfLive(gen) {
                 it.copy(
@@ -753,14 +765,17 @@ internal class RustSessionControllerAdapter(
         }
 
         override fun onCursorUpdated(cursor: MobileCursorSnapshot) {
+            if (retired.get()) return
             stateGate.updateIfLive(gen) { it.copy(cursor = cursor.mergeIntoCursor(it.cursor)) }
         }
 
         override fun onRemoteClipboardText(text: String) {
+            if (retired.get()) return
             if (stateGate.isLive(gen) && text.isNotEmpty()) clipboardBridge?.applyRemoteClipboardText(text)
         }
 
         override fun onSystemControlAck(action: String, accepted: Boolean, detail: String?) {
+            if (retired.get()) return
             var handled = false
             val committed = stateGate.updateIfLive(gen) { cur ->
                 val reduced = SessionElevationPolicy.reduceAck(cur, action, accepted, detail)
@@ -777,6 +792,7 @@ internal class RustSessionControllerAdapter(
         }
 
         override fun onSessionError(message: String) {
+            if (retired.get()) return
             if (message.isBlank()) return
             val uipi = SessionElevationPolicy.looksLikeUipiBlock(message)
             val committed = stateGate.updateIfLive(gen) {

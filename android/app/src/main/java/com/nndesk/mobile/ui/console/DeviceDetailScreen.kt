@@ -27,6 +27,7 @@ import com.nndesk.mobile.bridge.ConsoleBridge
 import com.nndesk.mobile.bridge.DeviceAppsSectionUi
 import com.nndesk.mobile.bridge.DeviceCardUi
 import com.nndesk.mobile.bridge.DeviceMutationResultUi
+import com.nndesk.mobile.bridge.DiscoverySourceUi
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -45,6 +46,10 @@ import kotlinx.coroutines.launch
  */
 internal const val DELETE_DEVICE_TOMBSTONE_MESSAGE =
     "删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。"
+
+/** 本地保存设备只删除本机记录，不得暗示已经解绑服务端或目标电脑。 */
+internal const val DELETE_LOCAL_DEVICE_MESSAGE =
+    "仅从本机保存的设备列表移除，不会解绑服务端账号或目标电脑；之后仍可通过局域网发现或重新添加。"
 
 /**
  * 指挥卡和管理菜单共享本机会话归属，所有远端动作经过同一授权入口。
@@ -321,7 +326,11 @@ internal fun DeviceDetailScreen(
     if (showDeleteConfirm && !activeSessionForThisPeer) {
         ConfirmActionDialog(
             title = "删除设备",
-            message = DELETE_DEVICE_TOMBSTONE_MESSAGE,
+            message = if (device.discoverySource == DiscoverySourceUi.ACCOUNT_SYNC) {
+                DELETE_DEVICE_TOMBSTONE_MESSAGE
+            } else {
+                DELETE_LOCAL_DEVICE_MESSAGE
+            },
             confirmLabel = if (deleteSubmitting) "删除中…" else "删除",
             confirmEnabled = !deleteSubmitting,
             errorMessage = deleteError,

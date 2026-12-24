@@ -10,19 +10,23 @@ pub use self::helpers_addr::{
     merge_and_prioritize_direct_addrs, resolve_effective_relay_policy_and_hint, urls_contain_relay,
 };
 
-use std::{collections::BTreeMap, sync::Arc};
-
-use nndesk_application::ports::storage::{DeviceRepository, SettingsStore};
-use nndesk_domain::{
-    AccountScope, Device, DeviceDiscoverySource, DeviceStatus, EndpointIdentity, MacAddress,
-    WakeOnLanConfig,
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
 };
 
+use nndesk_application::ports::storage::{DeviceRepository, SettingsStore};
+use nndesk_domain::{AccountScope, Device, DeviceDiscoverySource, DeviceStatus, EndpointIdentity};
+
 use crate::{
+    account_manager::{AccountIdentityState, AccountOperationContext, MobileAccountManager},
     error::MobileError,
     runtime::MobileCoreRuntime,
     session::MobileRemoteSession,
-    types::{MobileAccountSnapshot, MobileDeviceItem, MobileDeviceSnapshotDto, MobileSettings},
+    types::{
+        MobileAccountSnapshot, MobileDeviceItem, MobileDeviceSnapshotDto, MobileLogoutResult,
+        MobileSettings,
+    },
 };
 
 impl MobileCoreRuntime {
@@ -75,10 +79,23 @@ impl MobileCoreRuntime {
         &self,
     ) -> Result<Vec<MobileDeviceItem>, MobileError> {
         let local_ep = self.transport_hub.local_peer_address().endpoint_id;
-        let scope = self.account.active_account_scope();
-        let saved = match &scope {
-            Some(scope) => self.device_repo.list_account_devices(scope).await?,
-            None => self.device_repo.list_local_devices().await?,
+        let identity = self.account.account_identity_state();
+        let (saved, account_owned) = match identity {
+            AccountIdentityState::SignedIn(scope) => {
+                (self.device_repo.list_account_devices(&scope).await?, true)
+            }
+            // 旧 Vault 身份待确认时只读明确属于用户本地维护的设备，绝不冒充已退出读账号表。
+            AccountIdentityState::SignedOut | AccountIdentityState::PendingIdentityResolution => {
+                (self.device_repo.list_local_devices().await?, false)
+            }
+        };
+        let account_endpoints: HashSet<EndpointIdentity> = if account_owned {
+            saved
+                .iter()
+                .map(|device| device.endpoint_id.clone())
+                .collect()
+        } else {
+            HashSet::new()
         };
         let lan_peers = self.transport_hub.discovered_lan_peers().await;
         let mut map: BTreeMap<EndpointIdentity, Device> = BTreeMap::new();
@@ -120,7 +137,12 @@ impl MobileCoreRuntime {
             .iter()
             .map(|dev| {
                 let (hint, trusted) = self.account.lookup_peer_context(dev.endpoint_id.as_str());
-                MobileDeviceItem::from_domain(dev, hint.and_then(|h| h.relay_url), trusted)
+                MobileDeviceItem::from_domain(
+                    dev,
+                    hint.and_then(|h| h.relay_url),
+                    trusted,
+                    account_endpoints.contains(&dev.endpoint_id),
+                )
             })
             .collect())
     }
@@ -142,18 +164,27 @@ impl MobileCoreRuntime {
     pub(crate) async fn resolve_device_for_mutation(
         &self,
         id: nndesk_domain::DeviceId,
+        context: &AccountOperationContext,
     ) -> Result<(Device, Option<AccountScope>), MobileError> {
-        if let Some(scope) = self.account.active_account_scope() {
-            let device = self
-                .device_repo
-                .get_account_device(&scope, id)
-                .await?
-                .ok_or_else(|| MobileError::NotFound {
-                    reason: "目标设备已不在当前账号设备列表中，请刷新后重试".to_string(),
-                })?;
-            return Ok((device, Some(scope)));
+        self.account
+            .ensure_operation_context_current(context)
+            .await?;
+        match &context.identity {
+            AccountIdentityState::SignedIn(scope) => {
+                let device = self
+                    .device_repo
+                    .get_account_device(scope, id)
+                    .await?
+                    .ok_or_else(|| MobileError::NotFound {
+                        reason: "目标设备已不在当前账号设备列表中，请刷新后重试".to_string(),
+                    })?;
+                Ok((device, Some(scope.clone())))
+            }
+            AccountIdentityState::PendingIdentityResolution => {
+                Err(MobileAccountManager::pending_identity_error())
+            }
+            AccountIdentityState::SignedOut => Ok((self.load_local_device(id).await?, None)),
         }
-        Ok((self.load_local_device(id).await?, None))
     }
 
     /// 未登录时只解析本机来源设备，避免仅因账号绑定而创建的 `AccountOnly` 行可被离线改名或删除。
@@ -168,121 +199,21 @@ impl MobileCoreRuntime {
             })
     }
 
-    fn device_item_for(&self, updated: &Device) -> MobileDeviceItem {
+    /// 将领域设备映射为跨语言卡片，显式保留账号归属而非用免密标记替代。
+    pub(crate) fn device_item_for(
+        &self,
+        updated: &Device,
+        account_owned: bool,
+    ) -> MobileDeviceItem {
         let (hint, trusted) = self
             .account
             .lookup_peer_context(updated.endpoint_id.as_str());
-        MobileDeviceItem::from_domain(updated, hint.and_then(|h| h.relay_url), trusted)
-    }
-
-    pub(crate) async fn rename_device_inner(
-        &self,
-        device_id: &str,
-        new_name: String,
-    ) -> Result<MobileDeviceItem, MobileError> {
-        let id = parse_device_uuid(device_id)?;
-        let (device, scope) = self.resolve_device_for_mutation(id).await?;
-        if scope.is_some() {
-            let updated = self
-                .account
-                .rename_synced_device(device.endpoint_id.as_str(), new_name)
-                .await?;
-            return Ok(self.device_item_for(&updated));
-        }
-        let updated = self.directory.rename_device(id, new_name).await?;
-        Ok(self.device_item_for(&updated))
-    }
-
-    pub(crate) async fn set_device_favorite_inner(
-        &self,
-        device_id: &str,
-        favorite: bool,
-    ) -> Result<MobileDeviceItem, MobileError> {
-        let id = parse_device_uuid(device_id)?;
-        let (device, scope) = self.resolve_device_for_mutation(id).await?;
-        if scope.is_some() {
-            let updated = self
-                .account
-                .set_synced_device_favorite(device.endpoint_id.as_str(), favorite)
-                .await?;
-            return Ok(self.device_item_for(&updated));
-        }
-        let updated = self.directory.set_favorite(id, favorite).await?;
-        Ok(self.device_item_for(&updated))
-    }
-
-    pub(crate) async fn configure_device_wol_inner(
-        &self,
-        device_id: &str,
-        mac_address: Option<String>,
-        broadcast_addr: Option<String>,
-        port: Option<i32>,
-    ) -> Result<MobileDeviceItem, MobileError> {
-        let id = parse_device_uuid(device_id)?;
-        if let Some(p) = port
-            && !(1..=65535).contains(&p)
-        {
-            return Err(MobileError::invalid_arg(format!(
-                "WoL 端口必须在 1 到 65535 之间，当前为 {p}"
-            )));
-        }
-        let wol = match mac_address
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw_mac) => {
-                let mac = MacAddress::parse(raw_mac)?;
-                let mut cfg = WakeOnLanConfig::new(mac);
-                if let Some(b) = broadcast_addr.filter(|s| !s.trim().is_empty()) {
-                    cfg.broadcast_addr = b.trim().to_owned();
-                }
-                if let Some(p) = port {
-                    cfg.port = p as u16;
-                }
-                cfg.validate()?;
-                Some(cfg)
-            }
-            None => None,
-        };
-        let (device, scope) = self.resolve_device_for_mutation(id).await?;
-        if scope.is_some() {
-            let updated = self
-                .account
-                .configure_synced_device_wol(device.endpoint_id.as_str(), wol)
-                .await?;
-            return Ok(self.device_item_for(&updated));
-        }
-        let updated = self.directory.configure_wol(id, wol).await?;
-        Ok(self.device_item_for(&updated))
-    }
-
-    pub(crate) async fn wake_device_inner(&self, device_id: &str) -> Result<(), MobileError> {
-        let id = parse_device_uuid(device_id)?;
-        let (device, scope) = self.resolve_device_for_mutation(id).await?;
-        if scope.is_some() {
-            let wol = device.wol.as_ref().ok_or_else(|| {
-                MobileError::invalid_arg("该设备尚未配置 Wake-on-LAN MAC 地址".to_owned())
-            })?;
-            self.directory.wake_wol(wol).await?;
-        } else {
-            self.directory.wake_device(id).await?;
-        }
-        self.diagnostics
-            .record("wol", format!("已发送局域网唤醒魔术包 device_id={id}"));
-        Ok(())
-    }
-
-    pub(crate) async fn delete_device_inner(&self, device_id: &str) -> Result<bool, MobileError> {
-        let id = parse_device_uuid(device_id)?;
-        let (device, scope) = self.resolve_device_for_mutation(id).await?;
-        if scope.is_some() {
-            return self
-                .account
-                .delete_synced_device(device.endpoint_id.as_str())
-                .await;
-        }
-        Ok(self.directory.delete_device(id).await?)
+        MobileDeviceItem::from_domain(
+            updated,
+            hint.and_then(|h| h.relay_url),
+            trusted,
+            account_owned,
+        )
     }
 
     /// 登录自建服账号：健康元数据先暂存，注册、主机同步和 Vault 全部成功后才提交并重绑中继。
@@ -292,13 +223,20 @@ impl MobileCoreRuntime {
         username: &str,
         password: &str,
     ) -> Result<MobileAccountSnapshot, MobileError> {
-        // 在慢速登录 HTTP 发出前捕获代次；期间发生登出或另一登录会让旧结果在提交前被丢弃。
+        // 认证 HTTP 不持生命周期锁，登出仍可及时推进代次取消慢速登录。
         let expected_generation = self.account.current_generation();
         let dev_name = self.current_device_name();
         let staged = self
             .account
             .authenticate_login(server_url, username, password, expected_generation)
             .await?;
+        // 只有进入注册/提交流程才串行化；获得锁后再次核对，旧登录不得穿插新一轮登出清理。
+        let _lifecycle = self.account.lifecycle_lock.lock().await;
+        if self.account.current_generation() != expected_generation {
+            return Err(MobileError::Cancelled {
+                reason: "账号会话已切换或退出，已丢弃过期登录请求".to_string(),
+            });
+        }
         let local_addr = self.transport_hub.local_peer_address();
         self.account
             .sync_staged_devices_internal(staged, &dev_name, &local_addr, expected_generation)
@@ -328,6 +266,12 @@ impl MobileCoreRuntime {
                 expected_generation,
             )
             .await?;
+        let _lifecycle = self.account.lifecycle_lock.lock().await;
+        if self.account.current_generation() != expected_generation {
+            return Err(MobileError::Cancelled {
+                reason: "账号会话已切换或退出，已丢弃过期注册请求".to_string(),
+            });
+        }
         let local_addr = self.transport_hub.local_peer_address();
         self.account
             .sync_staged_devices_internal(staged, &dev_name, &local_addr, expected_generation)
@@ -336,12 +280,11 @@ impl MobileCoreRuntime {
         Ok(self.account.snapshot())
     }
 
-    /// 退出自建服账号并重置底层中继策略：先吊销服务端主控信任与本地凭据，
-    /// 再立即调用 `reapply_custom_relay_if_needed` 解除端点对已退出服务器中继及 QAD 证书的绑定。
-    pub(crate) async fn logout_account_inner(&self) -> Result<(), MobileError> {
-        self.account.logout().await?;
+    /// 退出后立即解除旧中继绑定，并把本地、解绑、令牌三段结果原样返回给两端 UI。
+    pub(crate) async fn logout_account_inner(&self) -> Result<MobileLogoutResult, MobileError> {
+        let result = self.account.logout().await?;
         self.reapply_custom_relay_if_needed().await;
-        Ok(())
+        Ok(result)
     }
 
     /// 刷新已登录账号设备列表：先尝试刷新健康证书元数据并热重绑自定义中继，

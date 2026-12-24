@@ -29,8 +29,8 @@ use nndesk_domain::{
 use super::mapping::host_snapshot as map_host_snapshot;
 use crate::{
     account_manager::{
-        AccountMemoryState, LocalDeviceNameStore, MOBILE_ACCOUNT_VAULT_KEY, MobileAccountManager,
-        StoredMobileAccount,
+        AccountMemoryState, AccountOperationContext, LocalDeviceNameStore,
+        MOBILE_ACCOUNT_VAULT_KEY, MobileAccountManager, StoredMobileAccount,
     },
     error::MobileError,
     security_adapter::DiagnosticLogBuffer,
@@ -38,11 +38,11 @@ use crate::{
 };
 
 #[derive(Default)]
-struct FakeDeviceRepo {
-    devices: Mutex<Vec<Device>>,
+pub(crate) struct FakeDeviceRepo {
+    pub(crate) devices: Mutex<Vec<Device>>,
     fail_reconcile: AtomicBool,
-    reconcile_calls: AtomicUsize,
-    clear_scope_calls: AtomicUsize,
+    pub(crate) reconcile_calls: AtomicUsize,
+    pub(crate) clear_scope_calls: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -136,6 +136,18 @@ impl DeviceRepository for FakeDeviceRepo {
         Ok(self.devices.lock().unwrap().clone())
     }
 
+    async fn get_account_device(
+        &self,
+        scope: &AccountScope,
+        device_id: DeviceId,
+    ) -> Result<Option<Device>, AppError> {
+        Ok(self
+            .list_account_devices(scope)
+            .await?
+            .into_iter()
+            .find(|device| device.id == device_id))
+    }
+
     async fn list_local_devices(&self) -> Result<Vec<Device>, AppError> {
         Ok(self.devices.lock().unwrap().clone())
     }
@@ -193,8 +205,8 @@ impl DeviceRepository for FakeDeviceRepo {
 }
 
 #[derive(Default)]
-struct FakeLocalNameStore {
-    persisted: Mutex<Vec<String>>,
+pub(crate) struct FakeLocalNameStore {
+    pub(crate) persisted: Mutex<Vec<String>>,
     fail: AtomicBool,
 }
 
@@ -210,7 +222,7 @@ impl LocalDeviceNameStore for FakeLocalNameStore {
 }
 
 #[derive(Default)]
-struct FakeVault {
+pub(crate) struct FakeVault {
     value: Mutex<Option<Vec<u8>>>,
     store_calls: AtomicUsize,
     fail_on_store: AtomicUsize,
@@ -242,7 +254,7 @@ impl SecretVault for FakeVault {
     }
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -250,7 +262,10 @@ fn block_on<F: Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-fn manager_with(repo: Arc<FakeDeviceRepo>, vault: Arc<FakeVault>) -> MobileAccountManager {
+pub(crate) fn manager_with(
+    repo: Arc<FakeDeviceRepo>,
+    vault: Arc<FakeVault>,
+) -> MobileAccountManager {
     MobileAccountManager {
         api: MobileServerClient::new(&[]).expect("server client"),
         vault,
@@ -260,13 +275,18 @@ fn manager_with(repo: Arc<FakeDeviceRepo>, vault: Arc<FakeVault>) -> MobileAccou
         client_os: "android".to_owned(),
         sync_lock: tokio::sync::Mutex::new(()),
         session_op_lock: tokio::sync::Mutex::new(()),
+        lifecycle_lock: tokio::sync::Mutex::new(()),
         session_generation: AtomicU64::new(0),
         state: Mutex::new(AccountMemoryState::default()),
         local_name_store: None,
     }
 }
 
-fn manager_with_name_store(
+pub(crate) fn operation_context(manager: &MobileAccountManager) -> AccountOperationContext {
+    block_on(manager.capture_operation_context())
+}
+
+pub(crate) fn manager_with_name_store(
     repo: Arc<FakeDeviceRepo>,
     vault: Arc<FakeVault>,
     store: Arc<FakeLocalNameStore>,
@@ -274,7 +294,7 @@ fn manager_with_name_store(
     manager_with(repo, vault).with_local_device_name_store(store)
 }
 
-fn account() -> StoredMobileAccount {
+pub(crate) fn account() -> StoredMobileAccount {
     StoredMobileAccount {
         server_url: "https://a.example".to_owned(),
         user_id: Some("u-a".to_owned()),
@@ -291,7 +311,7 @@ fn account() -> StoredMobileAccount {
     }
 }
 
-fn device(channel: char, name: &str) -> Device {
+pub(crate) fn device(channel: char, name: &str) -> Device {
     Device::new(
         name,
         EndpointIdentity::parse(channel.to_string().repeat(32)).expect("endpoint"),
@@ -642,9 +662,12 @@ fn server_first_rename_failure_leaves_account_device_untouched() {
     let existing = device('2', "old-name");
     repo.devices.lock().unwrap().push(existing.clone());
 
-    let err = block_on(
-        manager.rename_synced_device(existing.endpoint_id.as_str(), "new-name".to_owned()),
-    )
+    let context = operation_context(&manager);
+    let err = block_on(manager.rename_synced_device(
+        existing.endpoint_id.as_str(),
+        "new-name".to_string(),
+        &context,
+    ))
     .expect_err("network failure must surface");
     assert!(matches!(err, crate::error::MobileError::Network { .. }));
     let devices = repo.devices.lock().unwrap();
@@ -689,9 +712,13 @@ fn server_first_rename_success_updates_account_device_from_response() {
     let existing = device('2', "old-name");
     repo.devices.lock().unwrap().push(existing.clone());
 
-    let updated =
-        block_on(manager.rename_synced_device(existing.endpoint_id.as_str(), "Renamed".to_owned()))
-            .expect("successful PATCH should commit");
+    let context = operation_context(&manager);
+    let updated = block_on(manager.rename_synced_device(
+        existing.endpoint_id.as_str(),
+        "Renamed".to_string(),
+        &context,
+    ))
+    .expect("successful PATCH should commit");
     server.join().expect("server thread");
     assert_eq!(updated.name, "Renamed");
     assert!(updated.favorite);
@@ -701,7 +728,7 @@ fn server_first_rename_success_updates_account_device_from_response() {
     assert!(devices[0].favorite);
 }
 
-fn read_http_request(socket: &mut std::net::TcpStream) -> String {
+pub(crate) fn read_http_request(socket: &mut std::net::TcpStream) -> String {
     let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -767,7 +794,7 @@ where
     (format!("http://{addr}"), handle)
 }
 
-fn local_peer_addr() -> PeerAddress {
+pub(crate) fn local_peer_addr() -> PeerAddress {
     PeerAddress {
         endpoint_id: EndpointIdentity::parse("1".repeat(32)).expect("endpoint"),
         direct_addrs: Vec::new(),
@@ -775,7 +802,7 @@ fn local_peer_addr() -> PeerAddress {
     }
 }
 
-fn server_dto_json(endpoint_id: &str, name: &str) -> String {
+pub(crate) fn server_dto_json(endpoint_id: &str, name: &str) -> String {
     format!(
         r#"{{"endpoint_id":"{endpoint_id}","name":"{name}","os":"android","role":"controller","favorite":false,"wol_mac":null,"wol_broadcast":null,"wol_port":null,"relay_url":null,"direct_addrs":[],"last_seen_at":"2030-01-01T00:00:00Z","online":true}}"#
     )
@@ -1088,7 +1115,9 @@ fn delete_synced_device_updates_vault_trusted_endpoints_and_count_for_restart() 
         guard.session = Some(stored);
     }
 
-    block_on(manager.delete_synced_device(ep_del.as_str())).expect("delete should succeed");
+    let context = operation_context(&manager);
+    block_on(manager.delete_synced_device(ep_del.as_str(), &context))
+        .expect("delete should succeed");
     server.join().expect("server thread");
     assert_eq!(manager.snapshot().synced_host_count, 1);
     {

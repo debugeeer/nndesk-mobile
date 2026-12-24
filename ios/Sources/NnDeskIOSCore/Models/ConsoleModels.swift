@@ -43,6 +43,7 @@ public enum DeviceOnlineStatus: String, Codable, Sendable {
 /// 设备发现或归属来源。
 public enum DeviceDiscoveryOrigin: String, Codable, Sendable {
     case saved
+    case accountSync
     case lanMdns
     case quickAssist
 }

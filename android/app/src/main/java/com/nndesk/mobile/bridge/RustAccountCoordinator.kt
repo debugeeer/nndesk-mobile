@@ -5,6 +5,7 @@ import com.nndesk.mobile.bridge.RustCoreMappers.readableError
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiAccount
 import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobileException
+import com.nndesk.mobile.core.MobileLogoutResult
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,14 +27,20 @@ internal class RustAccountCoordinator(
     /** 登录切换或退出后立即重读「更多」只读列表，避免旧账号主控端残留。 */
     private val refreshMoreDevices: () -> Unit = {},
     /** 可等待的完整快照刷新；401 过期时必须在写入提示前完成账号快照回读。 */
-    private val reloadSnapshotAwaitable: suspend (autoSelectFirstOnline: Boolean) -> Unit = {
+    private val reloadSnapshotAwaitable: suspend (autoSelectFirstOnline: Boolean) -> Boolean = {
         reloadSnapshot(it)
+        true
     },
 ) {
 
-    private val sessionExpiryHandler = AccountSessionExpiryHandler(state) {
-        reloadSnapshotAwaitable(false)
-    }
+    private val sessionExpiryHandler = AccountSessionExpiryHandler(
+        state = state,
+        readAccountSnapshot = {
+            runtime.accountSnapshot().toUiAccount(state.value.account)
+        },
+        onSessionInvalidated = onAccountSessionChanged,
+        reloadLocalDevices = { reloadSnapshotAwaitable(false) },
+    )
 
     /** 探测、登录、注册共用同一代次；任一新操作都使之前的异步结果失效。 */
     private val accountOpGeneration = AtomicLong(0L)
@@ -354,15 +361,43 @@ internal class RustAccountCoordinator(
     /** 手动拉取最新同账号受控电脑列表。 */
     fun syncAccountDevices() {
         state.update { it.copy(account = it.account.copy(syncing = true, errorMessage = null)) }
+        val requestAccount = state.value.account
         scope.launch {
             val result = runCatching { runtime.syncAccountDevices() }
             if (result.isSuccess) {
-                reloadSnapshotAwaitable(false)
-                emitBanner("已同步最新电脑列表", false)
+                val refreshed = reloadSnapshotAwaitable(false)
+                if (refreshed) {
+                    emitBanner("服务端同步完成，已刷新最新电脑列表", false)
+                } else {
+                    val message = "服务端同步完成，但本地列表刷新失败，请稍后重试"
+                    state.update {
+                        it.copy(
+                            account = it.account.copy(
+                                syncing = false,
+                                errorMessage = message,
+                            ),
+                        )
+                    }
+                    emitBanner(message, true)
+                }
             } else {
                 val err = result.exceptionOrNull()
-                if (err != null && sessionExpiryHandler.handleSyncFailure(err)) {
-                    emitBanner(SESSION_EXPIRED_NOTICE, true)
+                if (err != null && isSessionAuthFailure(err)) {
+                    val handled = sessionExpiryHandler.handleSyncFailure(err)
+                    if (handled) {
+                        emitBanner(SESSION_EXPIRED_NOTICE, true)
+                    } else {
+                        val current = state.value.account
+                        val sameOperation = current.loggedIn == requestAccount.loggedIn &&
+                            current.serverUrl == requestAccount.serverUrl &&
+                            current.username == requestAccount.username &&
+                            current.registration.generation == requestAccount.registration.generation
+                        // 旧 401 已被新登录取代时不回写旧错误或新账号的 syncing 状态。
+                        if (sameOperation) {
+                            state.update { it.copy(account = it.account.copy(syncing = false)) }
+                            emitBanner(readableError(err), true)
+                        }
+                    }
                 } else {
                     state.update { it.copy(account = it.account.copy(syncing = false)) }
                     emitBanner(readableError(err ?: IllegalStateException("同步失败")), true)
@@ -371,17 +406,53 @@ internal class RustAccountCoordinator(
         }
     }
 
-    /** 退出登录并从服务端解绑本手机免密信任凭证。 */
+    /** 退出登录，并按本地、远端解绑、令牌注销的真实结果分别提示，绝不假报远端已解绑。 */
     fun logoutAccount() {
         scope.launch {
             runCatching { runtime.logoutAccount() }
-                .onSuccess {
+                .onSuccess { result ->
                     onAccountSessionChanged()
                     refreshMoreDevices()
                     reloadSnapshotAwaitable(true)
-                    emitBanner("已退出登录并从服务端解绑本机免密信任", false)
+                    val (message, isError) = logoutFeedback(result)
+                    state.update { current ->
+                        current.copy(
+                            account = current.account.copy(
+                                errorMessage = if (isError) message else null,
+                            ),
+                        )
+                    }
+                    emitBanner(message, isError)
                 }
                 .onFailure { emitBanner(readableError(it), true) }
         }
+    }
+
+    /** 将三段结构化结果折叠为准确文案；任一远端步骤未确认都使用警告而非成功横幅。 */
+    private fun logoutFeedback(result: MobileLogoutResult): Pair<String, Boolean> {
+        val warnings = buildList {
+            if (!result.localCleared) add("本地凭据或缓存清理尚未确认")
+            if (result.remoteUnbindAttempted && !result.remoteUnbindSucceeded) {
+                add("远端免密信任撤销尚未确认")
+            }
+            if (result.tokenLogoutAttempted && !result.tokenLogoutSucceeded) {
+                add("远端令牌注销尚未确认")
+            }
+        }
+        if (warnings.isEmpty()) {
+            val message = if (result.remoteUnbindAttempted) {
+                "已退出登录，本机免密信任已从服务端解绑且令牌已注销"
+            } else {
+                "已退出登录"
+            }
+            return message to false
+        }
+        val details = listOfNotNull(
+            result.localError,
+            result.remoteUnbindError,
+            result.tokenLogoutError,
+        ).filter { it.isNotBlank() }.joinToString("；")
+        val suffix = if (details.isEmpty()) "" else "（$details）"
+        return "本机已退出，${warnings.joinToString("；")}$suffix" to true
     }
 }

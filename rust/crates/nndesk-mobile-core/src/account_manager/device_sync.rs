@@ -474,4 +474,4 @@ impl MobileAccountManager {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

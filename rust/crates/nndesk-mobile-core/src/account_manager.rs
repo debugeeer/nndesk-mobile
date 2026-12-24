@@ -7,9 +7,19 @@
 
 mod device_sync;
 mod local_device;
+mod logout;
 mod mutations;
+mod operation_context;
+mod recovery;
+#[cfg(test)]
+mod session_mutation_regression_tests;
+#[cfg(test)]
+mod session_regression_tests;
+#[cfg(test)]
+mod session_test_support;
 
 pub(crate) use local_device::{LocalDeviceNameStore, RuntimeLocalDeviceNameStore};
+pub(crate) use operation_context::{AccountIdentityState, AccountOperationContext};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -124,6 +134,8 @@ pub struct MobileAccountManager {
     pub(super) sync_lock: tokio::sync::Mutex<()>,
     /// 串行化会话提交、登出与健康元数据持久化，阻止延迟响应覆盖新账号。
     pub(super) session_op_lock: tokio::sync::Mutex<()>,
+    /// 仅串行化登录、注册、恢复和登出生命周期，确保新登录等待旧会话远端清理完成。
+    pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
     pub(super) session_generation: AtomicU64,
     pub(super) state: Mutex<AccountMemoryState>,
     /// 本机设备名持久化端口；由运行时注入以同步 `settings.toml` 与内存缓存，轻量测试可缺省。
@@ -148,6 +160,7 @@ impl MobileAccountManager {
             client_os,
             sync_lock: tokio::sync::Mutex::new(()),
             session_op_lock: tokio::sync::Mutex::new(()),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
             session_generation: AtomicU64::new(0),
             state: Mutex::new(AccountMemoryState::default()),
             local_name_store: None,
@@ -166,17 +179,6 @@ impl MobileAccountManager {
     /// 读取当前会话代次；登出、401 失效与新账号提交都会推进代次。
     pub(crate) fn current_generation(&self) -> u64 {
         self.session_generation.load(Ordering::SeqCst)
-    }
-
-    /// 返回当前登录账号的服务器与用户范围；缺少用户标识时无法安全隔离账号设备。
-    pub fn active_account_scope(&self) -> Option<AccountScope> {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let session = guard.session.as_ref()?;
-        let user_id = session.user_id.as_deref()?.trim();
-        if user_id.is_empty() {
-            return None;
-        }
-        Some(AccountScope::new(session.server_url.clone(), user_id))
     }
 
     /// 返回当前账号设备与云端主控条目的只读副本，供“更多”页纯展示折叠。
@@ -211,158 +213,19 @@ impl MobileAccountManager {
         (stored.relay_url, hint)
     }
 
-    /// 冷启动阶段从加密保险库同步预热已保存的账号登录态与上次校验通过的同账号免密主机集合（零网络 I/O）。
-    /// 在同一状态锁下恢复中继地址和端口，保持离线时的提示一致。
-    pub async fn hydrate_cached_session_from_vault(&self) -> bool {
-        let Ok(Some(raw)) = self.vault.load_secret(MOBILE_ACCOUNT_VAULT_KEY).await else {
-            return false;
-        };
-        let Ok(stored) = serde_json::from_slice::<StoredMobileAccount>(&raw) else {
-            let _ = self.vault.delete_secret(MOBILE_ACCOUNT_VAULT_KEY).await;
-            return false;
-        };
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.discovered_relay_url = stored.relay_url.clone();
-        guard.discovered_server_url = Some(stored.server_url.clone());
-        guard.discovered_quic_port = stored.relay_quic_port;
-        guard.discovered_stun_ports = stored.relay_stun_ports;
-        guard.discovered_cert_pem = stored.relay_quic_cert_pem.clone();
-        guard.legacy_server_mode = stored.legacy_server_mode;
-        guard.synced_host_count = stored.synced_host_count;
-        guard.last_synced_unix_secs = stored.last_synced_unix_secs;
-        guard.cloud_controllers.clear();
-        guard.cloud_host_endpoints.clear();
-        guard.peer_hints.clear();
-        guard.trusted_host_endpoints.clear();
-        if !stored.legacy_server_mode {
-            for ep in &stored.trusted_host_endpoints {
-                if let Ok(parsed) = EndpointIdentity::parse(ep) {
-                    guard
-                        .trusted_host_endpoints
-                        .insert(parsed.as_str().to_owned());
-                }
-            }
-        }
-        guard.session = Some(stored);
-        true
-    }
-
-    /// 启动时从加密保险库静默恢复并校验已保存的账号会话、刷新 `/api/v1/health` 证书固定元数据并写回保险库。
-    pub async fn restore_and_verify_saved_session(&self) -> bool {
-        let generation = self.current_generation();
-        let existing = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.session.clone()
-        };
-        let stored = match existing {
-            Some(sess) => sess,
-            None => {
-                if !self.hydrate_cached_session_from_vault().await {
-                    return false;
-                }
-                let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(sess) = guard.session.clone() else {
-                    return false;
-                };
-                sess
-            }
-        };
-        let client = self.client_for_stored_account(&stored);
-        match client.me(&stored.server_url, &stored.token).await {
-            Ok(me) => {
-                if self.current_generation() != generation {
-                    return false;
-                }
-                if stored
-                    .user_id
-                    .as_deref()
-                    .is_none_or(|id| id.trim().is_empty())
-                    && !me.id.trim().is_empty()
-                {
-                    self.backfill_user_id_if_current(generation, &stored.token, &me.id)
-                        .await;
-                }
-                if let Ok((health, _)) = client.health(&stored.server_url).await {
-                    self.record_health_metadata_and_persist(
-                        &health,
-                        Some(&stored.server_url),
-                        Some(generation),
-                    )
-                    .await;
-                }
-                self.current_generation() == generation
-            }
-            Err(MobileError::AuthFailed { .. }) => {
-                if self
-                    .expire_session_if_token_matches(generation, &stored.token)
-                    .await
-                {
-                    self.diagnostics
-                        .record("account", "已保存的账号令牌失效，已自动退出");
-                }
-                false
-            }
-            Err(err) => {
-                self.diagnostics
-                    .record("account", format!("启动恢复账号暂未连通服务器：{err}"));
-                false
-            }
-        }
-    }
-
-    /// 仅在会话代次和令牌均未变化时补齐旧记录缺失的 user_id，并写回 Vault。
-    async fn backfill_user_id_if_current(&self, generation: u64, token: &str, user_id: &str) {
-        let _op = self.session_op_lock.lock().await;
-        if self.current_generation() != generation {
-            return;
-        }
-        let updated = {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(session) = guard
-                .session
-                .as_mut()
-                .filter(|session| session.token == token)
-            else {
-                return;
-            };
-            session.user_id = Some(user_id.to_owned());
-            session.clone()
-        };
-        if let Ok(encoded) = serde_json::to_vec(&updated)
-            && let Err(err) = self
-                .vault
-                .store_secret(MOBILE_ACCOUNT_VAULT_KEY, &encoded)
-                .await
-        {
-            self.diagnostics
-                .record("account", format!("持久化账号用户标识失败：{err}"));
-        }
-    }
-
-    /// 若当前已登录自建服，尽力拉取最新 `/api/v1/health` 并将变更的中继 QAD 元数据持久化至保险库。
-    pub async fn refresh_health_metadata_if_signed_in(&self) {
-        let generation = self.current_generation();
-        let server_url = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.session.as_ref().map(|s| s.server_url.clone())
-        };
-        let Some(server_url) = server_url else {
-            return;
-        };
-        let client = self.client_for_current_certs();
-        if let Ok((health, _)) = client.health(&server_url).await {
-            self.record_health_metadata_and_persist(&health, Some(&server_url), Some(generation))
-                .await;
-        }
-    }
-
     /// 返回当前账号登录与同步状态只读快照。
     pub fn snapshot(&self) -> MobileAccountSnapshot {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(sess) = &guard.session else {
             return MobileAccountSnapshot::default();
         };
-        let mode_note = if guard.legacy_server_mode {
+        let identity_resolved = sess
+            .user_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        let mode_note = if !identity_resolved {
+            "正在联网确认账号身份，暂停账号设备写入"
+        } else if guard.legacy_server_mode {
             "兼容旧服只读列表"
         } else {
             "同账号免密已就绪"
@@ -444,8 +307,12 @@ impl MobileAccountManager {
     pub fn lookup_peer_context(&self, endpoint_id: &str) -> (Option<PeerAddress>, bool) {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let hint = guard.peer_hints.get(endpoint_id).cloned();
-        let trusted = guard.session.is_some()
-            && !guard.legacy_server_mode
+        let trusted = guard.session.as_ref().is_some_and(|session| {
+            session
+                .user_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+        }) && !guard.legacy_server_mode
             && guard.trusted_host_endpoints.contains(endpoint_id);
         (hint, trusted)
     }
@@ -591,49 +458,5 @@ impl MobileAccountManager {
         };
         self.expire_session_locked(scope).await;
         true
-    }
-
-    /// 退出账号登录：先在会话锁内撤销内存态并推进代次（阻止在途同步/健康响应回写），
-    /// 再远端解绑主控、吊销令牌并清除本地凭据。
-    pub async fn logout(&self) -> Result<(), MobileError> {
-        let (maybe_sess, client, vault_result) = {
-            let _op = self.session_op_lock.lock().await;
-            let (session, scope) = {
-                let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let session = guard.session.clone();
-                let scope = guard.session.as_ref().and_then(|sess| {
-                    sess.user_id
-                        .as_deref()
-                        .filter(|id| !id.trim().is_empty())
-                        .map(|id| AccountScope::new(sess.server_url.clone(), id))
-                });
-                (session, scope)
-            };
-            let client = self.client_for_current_certs();
-            self.revoke_memory_session();
-            self.session_generation.fetch_add(1, Ordering::SeqCst);
-            let vault_result = self.vault.delete_secret(MOBILE_ACCOUNT_VAULT_KEY).await;
-            if let Some(scope) = &scope
-                && let Err(err) = self.device_repo.clear_account_scope(scope).await
-            {
-                self.diagnostics
-                    .record("account", format!("清理退出账号设备关联失败：{err}"));
-            }
-            (session, client, vault_result)
-        };
-        if let Some(sess) = maybe_sess {
-            let _ = client
-                .delete_device_idempotent(
-                    &sess.server_url,
-                    &sess.token,
-                    self.local_endpoint.as_str(),
-                )
-                .await;
-            let _ = client.logout(&sess.server_url, &sess.token).await;
-        }
-        self.diagnostics
-            .record("account", "已退出自建服账号并吊销本机主控信任节点");
-        vault_result?;
-        Ok(())
     }
 }

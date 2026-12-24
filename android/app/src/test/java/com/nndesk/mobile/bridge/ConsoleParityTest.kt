@@ -116,6 +116,7 @@ class ConsoleParityTest {
             os = MobileDeviceOs.WINDOWS,
             status = MobileDeviceStatus.ONLINE,
             discoverySource = MobileDiscoverySource.SAVED,
+            accountOwned = true,
             favorite = true,
             lanAddresses = listOf(" 192.168.31.18:11204 ", "", "100.64.0.9:11204", "203.0.113.5:11204"),
             relayUrl = " https://relay.company.internal/ ",
@@ -134,6 +135,11 @@ class ConsoleParityTest {
         assertEquals("https://relay.company.internal/", card.relayUrl)
         assertTrue(card.sameAccountTrusted)
         assertEquals(DiscoverySourceUi.ACCOUNT_SYNC, card.discoverySource)
+        assertEquals(
+            "sameAccountTrusted must not be used as a substitute for explicit account ownership",
+            DiscoverySourceUi.SAVED,
+            coreItem.copy(accountOwned = false).toUiCard(activeEndpointId = null).discoverySource,
+        )
 
         val connectReq = buildMobileConnectRequest(
             params = ConnectSessionParams(

@@ -77,6 +77,29 @@ class LocalDeviceNameFormStateTest {
         assertEquals(before, bridge.state.value)
     }
 
+    /** 64 个 Unicode 码点可提交，65 个必须保留草稿并显示内联错误，桥接层同步拒绝。 */
+    @Test
+    fun `local name form enforces 64 unicode code points with inline error`() = runBlocking {
+        val exact = LocalDeviceNameFormState(draft = "机".repeat(64))
+        assertTrue(exact.canSubmit)
+        assertEquals(64, exact.characterCount)
+        assertNull(exact.validationError)
+
+        val tooLong = LocalDeviceNameFormState(draft = "机".repeat(65))
+        assertFalse(tooLong.canSubmit)
+        assertEquals("设备名称不能超过 64 个字符", tooLong.displayError)
+        val rejected = tooLong.startSubmit()
+        assertFalse(rejected.submitting)
+        assertEquals("设备名称不能超过 64 个字符", rejected.errorMessage)
+        assertEquals(65, rejected.characterCount)
+
+        val bridge = FakeConsoleBridge()
+        val before = bridge.state.value
+        val result = bridge.renameLocalDevice("机".repeat(65))
+        assertTrue(result.isFailure)
+        assertEquals(before, bridge.state.value)
+    }
+
     @Test
     fun `authoritative name sync never overwrites user draft`() {
         val editing = LocalDeviceNameFormState(

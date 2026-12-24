@@ -221,13 +221,19 @@ extension ConsoleStore {
         do {
             _ = try await backend.syncAccountDevices()
             guard AccountIdentity(account) == identity else { return }
-            _ = await reloadDeviceSnapshot(expectedIdentity: identity)
+            let refreshed = await reloadDeviceSnapshot(expectedIdentity: identity)
             guard AccountIdentity(account) == identity else { return }
             let latestAccount = backend.accountSnapshot()
             if AccountIdentity(latestAccount) == identity {
                 account = latestAccount
             }
-            onToast?("已同步 \(account.syncedHostCount) 台受控电脑", .success)
+            if refreshed {
+                onToast?("服务端同步完成，已同步 \(account.syncedHostCount) 台受控电脑", .success)
+            } else {
+                let message = "服务端同步完成，但本地列表刷新失败，请稍后重试"
+                accountError = message
+                onToast?(message, .warning)
+            }
         } catch {
             if await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity) { return }
             accountError = LiveRustTypeMappers.describeError(error)
@@ -239,14 +245,20 @@ extension ConsoleStore {
         isAccountBusy = true
         defer { isAccountBusy = false }
         do {
-            try await backend.logoutAccount()
+            let result = try await backend.logoutAccount()
             account = backend.accountSnapshot()
-            devices = []
+            devices = devices.filter { $0.discoverySource != .accountSync }
             moreDevices = moreDevices.filter(\.isLocal)
             reconcileSelectedDeviceInfo()
             _ = await reloadDeviceSnapshot()
             passwordDraft = ""
-            onToast?("已安全退出并解绑免密凭证", .info)
+            if let message = result.errorMessage {
+                accountError = message
+                onToast?(message, .warning)
+                return false
+            }
+            accountError = nil
+            onToast?(result.successMessage, .info)
             return true
         } catch {
             accountError = LiveRustTypeMappers.describeError(error)

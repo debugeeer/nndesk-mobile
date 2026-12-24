@@ -8,6 +8,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -74,18 +75,11 @@ class SessionExpiryUiTest {
         )
 
         var reloadCount = 0
-        val handler = AccountSessionExpiryHandler(state) {
-            reloadCount += 1
-            // 模拟内核已撤销会话后重新读取到的权威快照：账号主机被清空，仅保留本地设备与本机条目。
-            state.update { current ->
-                current.copy(
-                    devices = listOf(localDevice),
-                    lanPeers = emptyList(),
-                    moreDevices = listOf(localInfo),
-                    account = AccountStateUi(serverUrl = current.account.serverUrl),
-                )
-            }
-        }
+        val handler = AccountSessionExpiryHandler(
+            state = state,
+            readAccountSnapshot = { AccountStateUi(serverUrl = serverUrl) },
+            reloadLocalDevices = { reloadCount += 1 },
+        )
 
         val handled = handler.handleSyncFailure(MobileException.AuthFailed("令牌已失效"))
 
@@ -112,8 +106,9 @@ class SessionExpiryUiTest {
         assertEquals(stable, state.value)
     }
 
+    /** 设备库真实抛错时，独立账号确认和 401 清理不得被提前返回跳过。 */
     @Test
-    fun `expired notice fallback still clears stale account data when snapshot reload fails`() = runBlocking {
+    fun `real device load failure after independent signed out read still clears stale account data`() = runBlocking {
         val staleHost = DeviceCardUi(
             deviceId = "host-1",
             endpointId = "ep-host",
@@ -130,13 +125,16 @@ class SessionExpiryUiTest {
                 account = AccountStateUi(loggedIn = true, username = "kong", serverUrl = "https://x"),
             ),
         )
-        val handler = AccountSessionExpiryHandler(state) {
-            // 内核已判定会话失效，即使随后读快照失败，状态仍应是权威未登录。
-            state.update { current ->
-                current.copy(account = AccountStateUi(serverUrl = current.account.serverUrl))
-            }
-            throw IllegalStateException("snapshot reload failed")
-        }
+        val handler = AccountSessionExpiryHandler(
+            state = state,
+            readAccountSnapshot = {
+                AccountStateUi(serverUrl = "https://x")
+            },
+            reloadLocalDevices = {
+                // 不预先改写登录态；真实设备加载失败发生在独立账号确认和 UI 清理之后。
+                throw IllegalStateException("device database load failed")
+            },
+        )
 
         assertTrue(handler.handleSyncFailure(IllegalStateException("wrapped", MobileException.AuthFailed("401"))))
 
@@ -188,17 +186,11 @@ class SessionExpiryUiTest {
             )
 
             var reloadCount = 0
-            val handler = AccountSessionExpiryHandler(state) {
-                reloadCount += 1
-                state.update { current ->
-                    current.copy(
-                        devices = listOf(localDevice),
-                        lanPeers = emptyList(),
-                        moreDevices = listOf(localInfo),
-                        account = AccountStateUi(serverUrl = current.account.serverUrl),
-                    )
-                }
-            }
+            val handler = AccountSessionExpiryHandler(
+                state = state,
+                readAccountSnapshot = { AccountStateUi(serverUrl = serverUrl) },
+                reloadLocalDevices = { reloadCount += 1 },
+            )
 
             val result = handleDeviceMutationFailure(
                 MobileException.AuthFailed("401 on $mutation"),
@@ -253,10 +245,16 @@ class SessionExpiryUiTest {
         )
         val reloadStarted = CompletableDeferred<Unit>()
         val allowReloadFinish = CompletableDeferred<Unit>()
-        val handler = AccountSessionExpiryHandler(state) {
-            reloadStarted.complete(Unit)
-            allowReloadFinish.await()
-        }
+        val handler = AccountSessionExpiryHandler(
+            state = state,
+            readAccountSnapshot = {
+                AccountStateUi(serverUrl = "https://account-a.example.com")
+            },
+            reloadLocalDevices = {
+                reloadStarted.complete(Unit)
+                allowReloadFinish.await()
+            },
+        )
 
         val mutationJob = async(start = CoroutineStart.UNDISPATCHED) {
             handleDeviceMutationFailure(
@@ -336,6 +334,118 @@ class SessionExpiryUiTest {
         }
         assertEquals("fresh-snapshot", state.value.localDeviceName)
         assertEquals(listOf(hostB), state.value.devices)
+    }
+
+    /** 即使 epoch 相同，旧请求序号也不得倒序覆盖较新的快照。 */
+    @Test
+    fun `same epoch older request cannot overwrite newer snapshot`() {
+        val hostB = DeviceCardUi(
+            deviceId = "host-b",
+            endpointId = "ep-host-b",
+            name = "Account B 主机",
+            discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+        )
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                devices = listOf(hostB),
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://account-b.example.com",
+                    username = "account-b",
+                ),
+            ),
+        )
+
+        state.update { current ->
+            current.commitSnapshotIfEpochCurrent(
+                startEpoch = 2L,
+                currentEpoch = 2L,
+                startRequest = 1L,
+                currentRequest = 2L,
+            ) {
+                copy(
+                    devices = emptyList(),
+                    account = AccountStateUi(),
+                )
+            }
+        }
+        assertTrue(state.value.account.loggedIn)
+        assertEquals(listOf(hostB), state.value.devices)
+
+        state.update { current ->
+            current.commitSnapshotIfEpochCurrent(
+                startEpoch = 2L,
+                currentEpoch = 2L,
+                startRequest = 2L,
+                currentRequest = 2L,
+            ) {
+                copy(localDeviceName = "latest-request")
+            }
+        }
+        assertEquals("latest-request", state.value.localDeviceName)
+    }
+
+    /** 精确编排“旧快照等待 → 401 清理 → 旧快照返回”，验证双重提交闸门。 */
+    @Test
+    fun `delayed signed in snapshot cannot return after 401 cleanup`() = runBlocking {
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://account-a.example.com",
+                    username = "account-a",
+                ),
+            ),
+        )
+        val epoch = AtomicLong(1L)
+        val request = AtomicLong(1L)
+        val oldSnapshotReady = CompletableDeferred<Unit>()
+        val releaseOldSnapshot = CompletableDeferred<Unit>()
+        val oldCommit = async(start = CoroutineStart.UNDISPATCHED) {
+            oldSnapshotReady.complete(Unit)
+            releaseOldSnapshot.await()
+            state.update { current ->
+                current.commitSnapshotIfEpochCurrent(
+                    startEpoch = 1L,
+                    currentEpoch = epoch.get(),
+                    startRequest = 1L,
+                    currentRequest = request.get(),
+                ) {
+                    copy(
+                        account = AccountStateUi(
+                            loggedIn = true,
+                            serverUrl = "https://account-a.example.com",
+                            username = "account-a",
+                        ),
+                        bannerMessage = null,
+                    )
+                }
+            }
+        }
+        oldSnapshotReady.await()
+        val handler = AccountSessionExpiryHandler(
+            state = state,
+            readAccountSnapshot = {
+                AccountStateUi(serverUrl = "https://account-a.example.com")
+            },
+            onSessionInvalidated = {
+                epoch.incrementAndGet()
+                request.incrementAndGet()
+            },
+            reloadLocalDevices = {
+                // 模拟清理后新发起的本地设备补载领取更新的请求序号。
+                request.incrementAndGet()
+            },
+        )
+
+        assertTrue(handler.handleSyncFailure(MobileException.AuthFailed("401")))
+        assertFalse(state.value.account.loggedIn)
+        releaseOldSnapshot.complete(Unit)
+        oldCommit.await()
+
+        assertFalse("late signed-in snapshot must be rejected", state.value.account.loggedIn)
+        assertEquals(SESSION_EXPIRED_NOTICE, state.value.account.errorMessage)
+        assertEquals(SESSION_EXPIRED_NOTICE, state.value.bannerMessage)
     }
 
     @Test

@@ -26,7 +26,7 @@ internal fun isSessionAuthFailure(error: Throwable): Boolean {
 }
 
 /**
- * 在已经刷新内核快照的基础上兜底清理账号残留并写入过期提示：
+ * 在已经确认内核会话失效后清理账号残留并写入过期提示：
  * - 账号主机与「更多」远端主控端不可继续展示，仅保留本机只读条目与未受影响的本地设备；
  * - 账号状态回到未登录并展示可恢复的重新登录提示，顶部横幅同步告知。
  */
@@ -56,57 +56,103 @@ internal fun ConsoleUiState.applySessionExpiredNotice(): ConsoleUiState {
 }
 
 /**
- * 仅在账号会话代次未变化时提交快照；旧读取在登录/退出跨挂起后必须原样丢弃。
- * 设计原因：把代次检查和状态拷贝放在同一个 `StateFlow.update` 原子重试块中，
- * 避免旧账号的 signed-out 快照覆盖新账号的设备与登录态。
+ * 仅在账号代次和刷新请求序号都未变化时提交快照；同 epoch 下较旧的请求也不得倒序覆盖。
+ * 设计原因：把双重检查和状态拷贝放在同一个 `StateFlow.update` 原子重试块中，避免旧账号或旧请求污染新状态。
  */
 internal fun ConsoleUiState.commitSnapshotIfEpochCurrent(
     startEpoch: Long,
     currentEpoch: Long,
+    startRequest: Long = 0L,
+    currentRequest: Long = 0L,
     commit: ConsoleUiState.() -> ConsoleUiState,
 ): ConsoleUiState {
-    if (startEpoch != currentEpoch) return this
+    if (startEpoch != currentEpoch || startRequest != currentRequest) return this
     return commit()
 }
 
-/**
- * 在刷新权威快照后仅当账号仍未登录时写入过期态；
- * 设计原因：401 处理可能跨挂起等待，期间用户可能已登录新账号，不能被旧会话的过期回调覆盖。
- * 返回是否真正应用了过期态。
- */
-internal fun MutableStateFlow<ConsoleUiState>.applySessionExpiredNoticeIfSignedOut(): Boolean {
-    var applied = false
-    update { current ->
-        if (current.account.loggedIn) {
-            applied = false
-            current
-        } else {
-            applied = true
-            current.applySessionExpiredNotice()
-        }
-    }
-    return applied
-}
+/** 身份快照仅用于判断操作归属，不包含可变的同步或横幅状态。 */
+private data class AccountSessionIdentity(
+    val loggedIn: Boolean,
+    val serverUrl: String,
+    val username: String,
+    val authenticating: Boolean,
+    val registrationGeneration: Long,
+)
+
+/** 提取登录身份与认证代次，用于拦截补载期间发生的新登录。 */
+private fun AccountStateUi.sessionIdentity() = AccountSessionIdentity(
+    loggedIn = loggedIn,
+    serverUrl = serverUrl,
+    username = username,
+    authenticating = authenticating,
+    registrationGeneration = registration.generation,
+)
 
 /**
- * 统一处理前台同步遇到 401 的 UI 收敛：先刷新内核账号/设备快照，再按权威登录态决定是否兜底清理。
- * 独立成类便于单测直接验证“刷新快照 → 校验会话归属 → 清旧主机 → 账号态与提示”的调用顺序。
+ * 统一处理同步遇到 401 的 UI 收敛：独立读取内核账号快照，确认已登出后先失效旧读取并清理，再异步补载本地设备。
+ * 设备库失败不影响已经确认的账号失效状态；补载期间出现新登录时返回 false，避免旧 401 继续传播过期结果。
  */
 internal class AccountSessionExpiryHandler(
     private val state: MutableStateFlow<ConsoleUiState>,
-    private val reloadSnapshot: suspend () -> Unit,
+    private val readAccountSnapshot: () -> AccountStateUi,
+    private val onSessionInvalidated: () -> Unit = {},
+    private val reloadLocalDevices: suspend () -> Unit = {},
 ) {
+    /** 先确认内核已登出再清理；返回 true 仅表示过期提示仍属于原会话，避免旧 401 污染新登录。 */
     suspend fun handleSyncFailure(error: Throwable): Boolean {
         if (!isSessionAuthFailure(error)) return false
-        runCatching { reloadSnapshot() }
-        // 刷新后若已有新账号登录，旧 401 不得清掉新会话与设备列表。
-        return state.applySessionExpiredNoticeIfSignedOut()
+        val expectedIdentity = state.value.account.sessionIdentity()
+        val latestAccount = try {
+            readAccountSnapshot()
+        } catch (_: Throwable) {
+            return false
+        }
+        // 内核仍有有效登录（通常是新账号）时，旧 401 不得清理当前 UI。
+        if (latestAccount.loggedIn) return false
+
+        // 先推进 epoch/request，同一时刻即可让所有旧快照提交失效，再清理旧账号投影。
+        onSessionInvalidated()
+        var applied = false
+        state.update { current ->
+            applied = false
+            if (current.account.sessionIdentity() != expectedIdentity) {
+                current
+            } else {
+                applied = true
+                current.applySessionExpiredNotice()
+            }
+        }
+        if (!applied) return false
+        val clearedIdentity = state.value.account.sessionIdentity()
+        runCatching { reloadLocalDevices() }
+        // 补载跨挂起期间若已开始/完成新登录，只保留新状态，不把旧 401 结果继续返回给调用方。
+        val remainsCurrent = state.value.account.sessionIdentity() == clearedIdentity
+        if (!remainsCurrent) {
+            state.update { current ->
+                if (!current.account.loggedIn) return@update current
+                val clearsBanner = current.bannerMessage == SESSION_EXPIRED_NOTICE
+                current.copy(
+                    account = if (current.account.errorMessage == SESSION_EXPIRED_NOTICE) {
+                        current.account.copy(errorMessage = null)
+                    } else {
+                        current.account
+                    },
+                    bannerMessage = if (clearsBanner) null else current.bannerMessage,
+                    bannerIsError = if (clearsBanner) false else current.bannerIsError,
+                    bannerFromInitialization = if (clearsBanner) {
+                        false
+                    } else {
+                        current.bannerFromInitialization
+                    },
+                )
+            }
+        }
+        return remainsCurrent
     }
 }
 
 /**
- * 统一设备写操作失败出口：401 先刷新账号快照并清理陈旧主机/更多投影，再返回统一过期提示；
- * 普通业务/网络失败保持原有错误横幅语义，绝不误清账号数据。
+ * 统一设备写操作失败出口：401 先独立确认并清理会话，普通业务/网络失败保持原有错误横幅语义。
  */
 internal suspend fun handleDeviceMutationFailure(
     error: Throwable,

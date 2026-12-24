@@ -101,6 +101,75 @@ final class DeviceSyncAndMoreViewModelsTests: XCTestCase {
         XCTAssertFalse(store.account.signedIn)
     }
 
+    /// 远端解绑失败不改写本机已退出的事实，但必须显示准确警告而非成功文案。
+    @MainActor
+    func testLogoutRemoteFailureKeepsLocalExitAndShowsUnconfirmedWarning() async {
+        let mock = MockMobileBackend()
+        mock.mockAccount = AccountSnapshot(
+            signedIn: true,
+            username: "alice",
+            serverUrl: "https://cloud.example.com",
+            syncSummary: "已同步",
+            syncedHostCount: 0
+        )
+        mock.mockLogoutResult = AccountLogoutResult(
+            localCleared: true,
+            remoteUnbindAttempted: true,
+            remoteUnbindSucceeded: false,
+            remoteUnbindError: "DELETE 500",
+            tokenLogoutAttempted: true,
+            tokenLogoutSucceeded: false,
+            tokenLogoutError: "offline"
+        )
+        let store = ConsoleStore(backend: mock)
+        var toasts: [(text: String, style: ToastStyle)] = []
+        store.onToast = { text, style in
+            toasts.append((text, style))
+        }
+
+        let loggedOut = await store.logoutAccount()
+
+        XCTAssertFalse(loggedOut)
+        XCTAssertFalse(store.account.signedIn)
+        let message = store.accountError ?? ""
+        XCTAssertTrue(message.hasPrefix("本机已退出，远端免密信任撤销尚未确认"))
+        XCTAssertTrue(message.contains("远端令牌注销尚未确认"))
+        XCTAssertTrue(message.contains("DELETE 500"))
+        XCTAssertFalse(message.contains("已从服务端解绑"))
+        XCTAssertEqual(toasts.last?.text, message)
+        XCTAssertEqual(toasts.last?.style, .warning)
+    }
+
+    /// 手动同步的服务端成功与本地刷新失败必须分开反馈，保留重新加载入口。
+    @MainActor
+    func testManualSyncDistinguishesServerSuccessFromLocalReloadFailure() async {
+        let mock = MockMobileBackend()
+        mock.mockAccount = AccountSnapshot(
+            signedIn: true,
+            username: "alice",
+            serverUrl: "https://cloud.example.com",
+            syncSummary: "已同步",
+            syncedHostCount: 0
+        )
+        let store = ConsoleStore(backend: mock)
+        await waitUntil { mock.loadDeviceSnapshotCallCount == 1 }
+        mock.loadDeviceSnapshotHandler = { @Sendable in
+            throw MockMobileBackend.mockError("device database load failed")
+        }
+        var toasts: [(text: String, style: ToastStyle)] = []
+        store.onToast = { text, style in
+            toasts.append((text, style))
+        }
+
+        await store.syncAccountDevices()
+
+        let expected = "服务端同步完成，但本地列表刷新失败，请稍后重试"
+        XCTAssertEqual(store.accountError, expected)
+        XCTAssertEqual(toasts.last?.text, expected)
+        XCTAssertEqual(toasts.last?.style, .warning)
+        XCTAssertTrue(store.account.signedIn)
+    }
+
     /// 只读设备信息标签必须为可读中文并覆盖全部 UniFFI 枚举分支。
     func testDeviceInfoLabelsAndReadOnlyShape() {
         XCTAssertEqual(DeviceInfoKindUI.localHost.kindLabel, "本机主机")

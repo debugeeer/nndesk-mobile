@@ -64,10 +64,13 @@ class FakeConsoleBridge(
         if (trimmed.isEmpty()) {
             return Result.failure(IllegalArgumentException("本机设备名称不能为空"))
         }
+        if (trimmed.codePointCount(0, trimmed.length) > 64) {
+            return Result.failure(IllegalArgumentException("本机设备名称不能超过 64 个字符"))
+        }
         forcedMutationError?.let { message ->
             return Result.failure(IllegalStateException(message))
         }
-        val canonical = trimmed.take(64)
+        val canonical = trimmed
         _state.update { cur ->
             cur.copy(
                 localDeviceName = canonical,

@@ -782,9 +782,9 @@ public protocol MobileCoreRuntimeProtocol: AnyObject, Sendable {
     func loginAccount(serverUrl: String, username: String, password: String) async throws  -> MobileAccountSnapshot
     
     /**
-     * 退出账号登录并立即从服务端吊销本机免密主控信任。
+     * 退出账号登录，分别返回本地清理、服务端解绑与令牌注销结果，失败不会被静默忽略。
      */
-    func logoutAccount() async throws 
+    func logoutAccount() async throws  -> MobileLogoutResult
     
     /**
      * 供 Android `ConnectivityManager` 在 Wi-Fi ↔ 5G 切网时主动调用，重绑端点并触发会话平滑重连。
@@ -1303,9 +1303,9 @@ open func loginAccount(serverUrl: String, username: String, password: String)asy
 }
     
     /**
-     * 退出账号登录并立即从服务端吊销本机免密主控信任。
+     * 退出账号登录，分别返回本地清理、服务端解绑与令牌注销结果，失败不会被静默忽略。
      */
-open func logoutAccount()async throws   {
+open func logoutAccount()async throws  -> MobileLogoutResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -1313,10 +1313,10 @@ open func logoutAccount()async throws   {
                         self.uniffiCloneHandle()
                 )
             },
-            pollFunc: ffi_nndesk_mobile_core_rust_future_poll_void,
-            completeFunc: ffi_nndesk_mobile_core_rust_future_complete_void,
-            freeFunc: ffi_nndesk_mobile_core_rust_future_free_void,
-            liftFunc: { $0 },
+            pollFunc: ffi_nndesk_mobile_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nndesk_mobile_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nndesk_mobile_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeMobileLogoutResult_lift,
             errorHandler: FfiConverterTypeMobileError_lift
         )
 }
@@ -5826,6 +5826,10 @@ public struct MobileDeviceItem: Equatable, Hashable {
     public var os: MobileDeviceOs
     public var status: MobileDeviceStatus
     public var discoverySource: MobileDiscoverySource
+    /**
+     * 显式账号关联归属；与免密信任标记独立，旧版只读账号主机也能准确识别。
+     */
+    public var accountOwned: Bool
     public var favorite: Bool
     public var lanAddresses: [String]
     public var relayUrl: String?
@@ -5838,7 +5842,10 @@ public struct MobileDeviceItem: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(deviceId: String, name: String, endpointId: String, shortEndpointId: String, os: MobileDeviceOs, status: MobileDeviceStatus, discoverySource: MobileDiscoverySource, favorite: Bool, lanAddresses: [String], relayUrl: String?, hasWol: Bool, wolMac: String?, wolBroadcast: String?, wolPort: Int32?, sameAccountTrusted: Bool, lastSeenUnixSecs: Int64?) {
+    public init(deviceId: String, name: String, endpointId: String, shortEndpointId: String, os: MobileDeviceOs, status: MobileDeviceStatus, discoverySource: MobileDiscoverySource, 
+        /**
+         * 显式账号关联归属；与免密信任标记独立，旧版只读账号主机也能准确识别。
+         */accountOwned: Bool, favorite: Bool, lanAddresses: [String], relayUrl: String?, hasWol: Bool, wolMac: String?, wolBroadcast: String?, wolPort: Int32?, sameAccountTrusted: Bool, lastSeenUnixSecs: Int64?) {
         self.deviceId = deviceId
         self.name = name
         self.endpointId = endpointId
@@ -5846,6 +5853,7 @@ public struct MobileDeviceItem: Equatable, Hashable {
         self.os = os
         self.status = status
         self.discoverySource = discoverySource
+        self.accountOwned = accountOwned
         self.favorite = favorite
         self.lanAddresses = lanAddresses
         self.relayUrl = relayUrl
@@ -5880,6 +5888,7 @@ public struct FfiConverterTypeMobileDeviceItem: FfiConverterRustBuffer {
                 os: FfiConverterTypeMobileDeviceOs.read(from: &buf), 
                 status: FfiConverterTypeMobileDeviceStatus.read(from: &buf), 
                 discoverySource: FfiConverterTypeMobileDiscoverySource.read(from: &buf), 
+                accountOwned: FfiConverterBool.read(from: &buf), 
                 favorite: FfiConverterBool.read(from: &buf), 
                 lanAddresses: FfiConverterSequenceString.read(from: &buf), 
                 relayUrl: FfiConverterOptionString.read(from: &buf), 
@@ -5900,6 +5909,7 @@ public struct FfiConverterTypeMobileDeviceItem: FfiConverterRustBuffer {
         FfiConverterTypeMobileDeviceOs.write(value.os, into: &buf)
         FfiConverterTypeMobileDeviceStatus.write(value.status, into: &buf)
         FfiConverterTypeMobileDiscoverySource.write(value.discoverySource, into: &buf)
+        FfiConverterBool.write(value.accountOwned, into: &buf)
         FfiConverterBool.write(value.favorite, into: &buf)
         FfiConverterSequenceString.write(value.lanAddresses, into: &buf)
         FfiConverterOptionString.write(value.relayUrl, into: &buf)
@@ -6662,6 +6672,87 @@ public func FfiConverterTypeMobileLocalPortCheck_lift(_ buf: RustBuffer) throws 
 #endif
 @Sendable public func FfiConverterTypeMobileLocalPortCheck_lower(_ value: MobileLocalPortCheck) -> RustBuffer {
     return FfiConverterTypeMobileLocalPortCheck.lower(value)
+}
+
+
+/**
+ * 登出三段结果：本地清理、远端免密解绑与令牌注销分别返回，失败不得被丢弃或假报成功。
+ */
+public struct MobileLogoutResult: Equatable, Hashable {
+    public var localCleared: Bool
+    public var localError: String?
+    public var remoteUnbindAttempted: Bool
+    public var remoteUnbindSucceeded: Bool
+    public var remoteUnbindError: String?
+    public var tokenLogoutAttempted: Bool
+    public var tokenLogoutSucceeded: Bool
+    public var tokenLogoutError: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(localCleared: Bool, localError: String?, remoteUnbindAttempted: Bool, remoteUnbindSucceeded: Bool, remoteUnbindError: String?, tokenLogoutAttempted: Bool, tokenLogoutSucceeded: Bool, tokenLogoutError: String?) {
+        self.localCleared = localCleared
+        self.localError = localError
+        self.remoteUnbindAttempted = remoteUnbindAttempted
+        self.remoteUnbindSucceeded = remoteUnbindSucceeded
+        self.remoteUnbindError = remoteUnbindError
+        self.tokenLogoutAttempted = tokenLogoutAttempted
+        self.tokenLogoutSucceeded = tokenLogoutSucceeded
+        self.tokenLogoutError = tokenLogoutError
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileLogoutResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileLogoutResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileLogoutResult {
+        return
+            try MobileLogoutResult(
+                localCleared: FfiConverterBool.read(from: &buf), 
+                localError: FfiConverterOptionString.read(from: &buf), 
+                remoteUnbindAttempted: FfiConverterBool.read(from: &buf), 
+                remoteUnbindSucceeded: FfiConverterBool.read(from: &buf), 
+                remoteUnbindError: FfiConverterOptionString.read(from: &buf), 
+                tokenLogoutAttempted: FfiConverterBool.read(from: &buf), 
+                tokenLogoutSucceeded: FfiConverterBool.read(from: &buf), 
+                tokenLogoutError: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileLogoutResult, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.localCleared, into: &buf)
+        FfiConverterOptionString.write(value.localError, into: &buf)
+        FfiConverterBool.write(value.remoteUnbindAttempted, into: &buf)
+        FfiConverterBool.write(value.remoteUnbindSucceeded, into: &buf)
+        FfiConverterOptionString.write(value.remoteUnbindError, into: &buf)
+        FfiConverterBool.write(value.tokenLogoutAttempted, into: &buf)
+        FfiConverterBool.write(value.tokenLogoutSucceeded, into: &buf)
+        FfiConverterOptionString.write(value.tokenLogoutError, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileLogoutResult_lift(_ buf: RustBuffer) throws -> MobileLogoutResult {
+    return try FfiConverterTypeMobileLogoutResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileLogoutResult_lower(_ value: MobileLogoutResult) -> RustBuffer {
+    return FfiConverterTypeMobileLogoutResult.lower(value)
 }
 
 
@@ -11305,7 +11396,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_login_account() != 20799) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_logout_account() != 32022) {
+    if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_logout_account() != 54215) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_notify_network_changed() != 53134) {

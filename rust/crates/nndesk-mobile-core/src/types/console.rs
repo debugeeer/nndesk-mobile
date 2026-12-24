@@ -152,6 +152,8 @@ pub struct MobileDeviceItem {
     pub os: MobileDeviceOs,
     pub status: MobileDeviceStatus,
     pub discovery_source: MobileDiscoverySource,
+    /// 显式账号关联归属；与免密信任标记独立，旧版只读账号主机也能准确识别。
+    pub account_owned: bool,
     pub favorite: bool,
     pub lan_addresses: Vec<String>,
     pub relay_url: Option<String>,
@@ -169,6 +171,7 @@ impl MobileDeviceItem {
         device: &Device,
         relay_url: Option<String>,
         same_account_trusted: bool,
+        account_owned: bool,
     ) -> Self {
         let (has_wol, wol_mac, wol_broadcast, wol_port) = match &device.wol {
             Some(cfg) => (
@@ -187,6 +190,7 @@ impl MobileDeviceItem {
             os: MobileDeviceOs::from(device.os),
             status: MobileDeviceStatus::from(device.status),
             discovery_source: MobileDiscoverySource::from(device.discovery_source),
+            account_owned,
             favorite: device.favorite,
             lan_addresses: device.lan_addresses.clone(),
             relay_url,
@@ -312,6 +316,19 @@ pub struct MobileAccountSnapshot {
     pub last_synced_unix_secs: Option<i64>,
     pub advertised_relay_url: Option<String>,
     pub relay_quic_port: Option<i32>,
+}
+
+/// 登出三段结果：本地清理、远端免密解绑与令牌注销分别返回，失败不得被丢弃或假报成功。
+#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+pub struct MobileLogoutResult {
+    pub local_cleared: bool,
+    pub local_error: Option<String>,
+    pub remote_unbind_attempted: bool,
+    pub remote_unbind_succeeded: bool,
+    pub remote_unbind_error: Option<String>,
+    pub token_logout_attempted: bool,
+    pub token_logout_succeeded: bool,
+    pub token_logout_error: Option<String>,
 }
 
 /// 移动端外观主题偏好。
