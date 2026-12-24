@@ -37,6 +37,7 @@ interface MobileRuntimeBackend {
     /** 前台静默心跳同步：只刷新账号设备与「更多」列表，失败不弹错误提示。 */
     fun refreshAccountHeartbeatAndDevices()
     suspend fun renameDevice(deviceId: String, newName: String): DeviceMutationResultUi
+    suspend fun renameLocalDevice(newName: String): Result<String>
     suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi
     suspend fun configureDeviceWol(deviceId: String, macAddress: String, broadcastAddr: String, port: Int): DeviceMutationResultUi
     suspend fun wakeDevice(deviceId: String): DeviceMutationResultUi
@@ -250,6 +251,15 @@ class AndroidConsoleBridge(
 
     override suspend fun renameDevice(deviceId: String, newName: String): DeviceMutationResultUi =
         mutateWithBackend { it.renameDevice(deviceId, newName) }
+
+    override suspend fun renameLocalDevice(newName: String): Result<String> {
+        val current = backendRef
+        if (current != null) return current.renameLocalDevice(newName)
+        ensureBackendInitializedAsync()
+        val message = unavailableBackendMessage()
+        postBanner(message, isError = true, fromInitialization = true)
+        return Result.failure(IllegalStateException(message))
+    }
 
     override suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi =
         mutateWithBackend { it.setDeviceFavorite(deviceId, favorite) }

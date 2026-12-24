@@ -27,9 +27,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,7 +74,15 @@ fun DevicesTabScreen(
     val unsavedLanPeers = remember(state.lanPeers, savedEndpointSet) {
         state.lanPeers.filterNot { it.endpointId.lowercase() in savedEndpointSet }
     }
-    var selectedMoreDevice by remember { mutableStateOf<DeviceInfoItemUi?>(null) }
+    // 只保存端点标识，显示条目始终从最新 moreDevices 响应式派生，避免同步/改名后抽屉展示旧快照。
+    var selectedMoreEndpointId by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedMoreDevice = resolveSelectedMoreDevice(selectedMoreEndpointId, state.moreDevices)
+    LaunchedEffect(selectedMoreEndpointId, state.moreDevices) {
+        val reconciled = reconcileSelectedMoreEndpointId(selectedMoreEndpointId, state.moreDevices)
+        if (reconciled != selectedMoreEndpointId) {
+            selectedMoreEndpointId = reconciled
+        }
+    }
 
     if (state.devices.isEmpty()) {
         EmptyDevicesBalancedView(
@@ -83,7 +93,7 @@ fun DevicesTabScreen(
             onLoginServer = onSwitchToAccount,
             onEnterAssistCode = onSwitchToAssist,
             onConnectLanPeer = onConnectLanPeer,
-            onSelectMoreDevice = { selectedMoreDevice = it },
+            onSelectMoreDevice = { selectedMoreEndpointId = it.endpointId },
             modifier = modifier.fillMaxSize(),
         )
     } else {
@@ -116,7 +126,7 @@ fun DevicesTabScreen(
             item(key = "more-devices-section") {
                 MoreDevicesSection(
                     items = state.moreDevices,
-                    onSelect = { selectedMoreDevice = it },
+                    onSelect = { selectedMoreEndpointId = it.endpointId },
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
@@ -126,7 +136,7 @@ fun DevicesTabScreen(
     selectedMoreDevice?.let { info ->
         DeviceInfoSheet(
             item = info,
-            onDismiss = { selectedMoreDevice = null },
+            onDismiss = { selectedMoreEndpointId = null },
             onCopyEndpointId = onCopyEndpointId,
         )
     }

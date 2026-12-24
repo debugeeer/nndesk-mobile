@@ -379,6 +379,12 @@ interface ConsoleBridge {
     /** 重命名已保存设备；服务端优先，失败返回可读错误且不关闭弹窗。 */
     suspend fun renameDevice(deviceId: String, newName: String): DeviceMutationResultUi
 
+    /**
+     * 重命名本机移动设备：已登录时服务端优先 PATCH，成功后返回服务端规范名称；
+     * 未登录时仅本地持久化。失败时保留调用方草稿并由 UI 内联展示错误。
+     */
+    suspend fun renameLocalDevice(newName: String): Result<String>
+
     /** 切换设备收藏置顶状态；失败保留旧状态并返回可读错误。 */
     suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi
 

@@ -3,6 +3,7 @@ package com.nndesk.mobile.bridge
 
 import com.nndesk.mobile.core.MobileAccountSnapshot
 import com.nndesk.mobile.core.MobileCoreRuntime
+import com.nndesk.mobile.core.MobileException
 import com.nndesk.mobile.core.MobileServerProbe
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -12,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -113,6 +115,84 @@ class RustAccountCoordinatorTest {
             assertFalse(state.value.account.authenticating)
         } finally {
             releaseLogin.countDown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `manual sync 401 refreshes snapshot clears stale hosts and sets expiry notice`() = runBlocking {
+        val runtime = mock(MobileCoreRuntime::class.java)
+        doAnswer { throw MobileException.AuthFailed("令牌已过期") }
+            .`when`(runtime).syncAccountDevices()
+        val staleHost = DeviceCardUi(
+            deviceId = "host-1",
+            endpointId = "ep-host-1",
+            name = "旧账号主机",
+            discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+        )
+        val localInfo = DeviceInfoItemUi(
+            endpointId = "local-ep",
+            name = "本机",
+            kind = DeviceInfoKindUi.LOCAL_CONTROLLER,
+            platform = "android",
+            online = true,
+            lastSeenEpochSecs = 1_733_500_000L,
+            relayUrl = null,
+            directAddrs = emptyList(),
+            isLocal = true,
+        )
+        val remoteInfo = localInfo.copy(
+            endpointId = "ep-remote",
+            name = "旧主控端",
+            kind = DeviceInfoKindUi.DESKTOP_CONTROLLER,
+            platform = "windows",
+            isLocal = false,
+        )
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                devices = listOf(staleHost),
+                moreDevices = listOf(localInfo, remoteInfo),
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://sync.example.com",
+                    username = "kong",
+                    syncedDeviceCount = 1,
+                ),
+            ),
+        )
+        var reloadCount = 0
+        var lastBanner: Pair<String, Boolean>? = null
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val coordinator = RustAccountCoordinator(
+            runtime = runtime,
+            scope = scope,
+            state = state,
+            reloadSnapshot = {},
+            emitBanner = { message, isError -> lastBanner = message to isError },
+            refreshMoreDevices = {},
+            reloadSnapshotAwaitable = {
+                reloadCount += 1
+                state.update { cur ->
+                    cur.copy(
+                        devices = emptyList(),
+                        moreDevices = listOf(localInfo),
+                        account = AccountStateUi(serverUrl = cur.account.serverUrl),
+                    )
+                }
+            },
+        )
+        try {
+            coordinator.syncAccountDevices()
+            job.children.toList().joinAll()
+            assertEquals(1, reloadCount)
+            assertFalse(state.value.account.loggedIn)
+            assertTrue(state.value.devices.isEmpty())
+            assertEquals(listOf(localInfo), state.value.moreDevices)
+            assertEquals("https://sync.example.com", state.value.account.serverUrl)
+            assertEquals(SESSION_EXPIRED_NOTICE, state.value.account.errorMessage)
+            assertEquals(SESSION_EXPIRED_NOTICE to true, lastBanner)
+        } finally {
             scope.cancel()
         }
     }

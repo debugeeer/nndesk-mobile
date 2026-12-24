@@ -237,6 +237,8 @@ data class MobilePreferencesUi(
 @Immutable
 data class ConsoleUiState(
     val localEndpointId: String = "",
+    /** 内核持久化的本机移动设备权威名称；设置页改名与「更多」本机条目共用该来源。 */
+    val localDeviceName: String = "",
     val devices: List<DeviceCardUi> = emptyList(),
     val lanPeers: List<DeviceCardUi> = emptyList(),
     /** 「更多」页只读设备信息（本机固定居首，含账号主控端）；不参与远控建连或设备管理。 */

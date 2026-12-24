@@ -59,6 +59,28 @@ class FakeConsoleBridge(
         return DeviceMutationResultUi.Success
     }
 
+    override suspend fun renameLocalDevice(newName: String): Result<String> {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) {
+            return Result.failure(IllegalArgumentException("本机设备名称不能为空"))
+        }
+        forcedMutationError?.let { message ->
+            return Result.failure(IllegalStateException(message))
+        }
+        val canonical = trimmed.take(64)
+        _state.update { cur ->
+            cur.copy(
+                localDeviceName = canonical,
+                moreDevices = cur.moreDevices.map {
+                    if (it.isLocal) it.copy(name = canonical) else it
+                },
+                bannerMessage = "已更新本机名称「$canonical」",
+                bannerIsError = false,
+            )
+        }
+        return Result.success(canonical)
+    }
+
     override suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi {
         forcedFailureOrNull()?.let { return it }
         _state.update { cur ->
@@ -536,11 +558,13 @@ class FakeConsoleBridge(
                     ),
                 ),
             )
+            val moreDevices = defaultPreviewMoreDevices()
             return ConsoleUiState(
                 localEndpointId = "a9f8e7d6c5b4a39281706f5e4d3c2b1a",
+                localDeviceName = moreDevices.firstOrNull { it.isLocal }?.name.orEmpty(),
                 devices = devices,
                 lanPeers = devices.filter { it.lanAddress != null },
-                moreDevices = defaultPreviewMoreDevices(),
+                moreDevices = moreDevices,
                 recentPeers = listOf(
                     RecentPeerUi(
                         endpointId = "75181fff98ab45ef0ac4",

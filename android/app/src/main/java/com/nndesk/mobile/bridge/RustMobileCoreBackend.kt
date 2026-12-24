@@ -58,9 +58,14 @@ class RustMobileCoreBackend(
     /** 前台心跳同步单次并发闸门，避免恢复回调与 30s 定时器叠加请求。 */
     private val heartbeatSyncInFlight = AtomicBoolean(false)
 
+    /** 首次启动默认名称仅用于内核初始配置与空白兜底，不参与后续偏好保存覆盖。 */
+    private val initialFallbackDeviceName =
+        "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "nnDesk Android" }
+
     private val _state: MutableStateFlow<ConsoleUiState>
     override val state: StateFlow<ConsoleUiState>
     private val accountCoordinator: RustAccountCoordinator
+    private val sessionExpiryHandler: AccountSessionExpiryHandler
 
     init {
         NnDeskNativeBridge.ensureInitialized(appContext)
@@ -70,17 +75,28 @@ class RustMobileCoreBackend(
             override fun storeMasterKey(key: ByteArray) { keystoreProvider.storeMasterKey(key) }
             override fun deleteMasterKey() { keystoreProvider.deleteMasterKey() }
         }
-        val friendlyDeviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "nnDesk Android" }
         runtime = MobileCoreRuntime.create(
             config = MobileRuntimeConfig(
                 filesDir = appContext.filesDir.absolutePath,
                 cacheDir = appContext.cacheDir.absolutePath,
-                deviceName = friendlyDeviceName,
+                deviceName = initialFallbackDeviceName,
             ),
             keyProvider = foreignKeyProvider,
         )
-        _state = MutableStateFlow(ConsoleUiState(localEndpointId = runtime.localEndpointId()))
+        val initialDeviceName = runCatching { runtime.loadSettings().deviceName.trim() }
+            .getOrNull()
+            .orEmpty()
+            .ifEmpty { initialFallbackDeviceName }
+        _state = MutableStateFlow(
+            ConsoleUiState(
+                localEndpointId = runtime.localEndpointId(),
+                localDeviceName = initialDeviceName,
+            ),
+        )
         state = _state.asStateFlow()
+        sessionExpiryHandler = AccountSessionExpiryHandler(_state) {
+            reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
+        }
         accountCoordinator = RustAccountCoordinator(
             runtime = runtime,
             scope = scope,
@@ -88,6 +104,9 @@ class RustMobileCoreBackend(
             reloadSnapshot = ::reloadSnapshotFromCore,
             emitBanner = ::emitBanner,
             refreshMoreDevices = ::refreshMoreDevicesNow,
+            reloadSnapshotAwaitable = { autoSelect ->
+                reloadSnapshotNow(autoSelectFirstOnline = autoSelect)
+            },
         )
         // 本机手机条目不依赖账号或远端主机，初始化后立即入列。
         refreshMoreDevicesNow()
@@ -100,8 +119,18 @@ class RustMobileCoreBackend(
     override fun syncPreferences(preferences: MobilePreferencesUi) {
         scope.launch {
             runCatching {
-                val friendlyName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "nnDesk Android" }
-                runtime.saveSettings(preferences.toCoreSettings(friendlyName))
+                // 保存主题/偏好时整体回写设置，设备名必须沿用内核权威值，绝不被厂商/型号覆盖。
+                val authoritativeName = resolveSettingsDeviceName(
+                    coreDeviceName = runtime.loadSettings().deviceName,
+                    stateDeviceName = _state.value.localDeviceName,
+                )
+                val saved = runtime.saveSettings(preferences.toCoreSettings(authoritativeName))
+                val savedName = saved.deviceName.trim()
+                if (savedName.isNotEmpty()) {
+                    _state.update { cur ->
+                        if (cur.localDeviceName == savedName) cur else cur.copy(localDeviceName = savedName)
+                    }
+                }
             }
         }
     }
@@ -125,29 +154,37 @@ class RustMobileCoreBackend(
     override fun refreshDevices() {
         _state.update { it.copy(refreshingDevices = true) }
         scope.launch {
-            if (runtime.accountSnapshot().signedIn) {
-                runCatching { runtime.syncAccountDevices() }
+            val syncError = if (runtime.accountSnapshot().signedIn) {
+                runCatching { runtime.syncAccountDevices() }.exceptionOrNull()
+            } else {
+                null
             }
-            reloadSnapshotNow(autoSelectFirstOnline = false)
+            if (syncError != null && isSessionAuthFailure(syncError)) {
+                reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
+                _state.update { it.applySessionExpiredNotice() }
+            } else {
+                reloadSnapshotNow(autoSelectFirstOnline = false)
+            }
             _state.update { it.copy(refreshingDevices = false) }
         }
     }
 
     /**
-     * 前台心跳同步只拉取账号心跳与设备列表，任何后台网络抖动只记日志不打扰用户。
+     * 前台心跳同步只拉取账号心跳与设备列表；普通网络抖动仅记日志，
+     * 401 会话过期则立即刷新账号快照、清理旧主机/更多列表并展示重新登录提示。
      */
     override fun refreshAccountHeartbeatAndDevices() {
         if (!_state.value.account.loggedIn) return
         if (!heartbeatSyncInFlight.compareAndSet(false, true)) return
         scope.launch {
             try {
-                runCatching { runtime.refreshAccountHeartbeatAndDevices() }
-                    .onSuccess {
-                        reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
-                    }
-                    .onFailure { err ->
-                        Log.w("NnDeskCore", "silent account heartbeat sync failed: ${readableError(err)}")
-                    }
+                val result = runCatching { runtime.refreshAccountHeartbeatAndDevices() }
+                val err = result.exceptionOrNull()
+                if (err == null) {
+                    reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
+                } else if (!sessionExpiryHandler.handleSyncFailure(err)) {
+                    Log.w("NnDeskCore", "silent account heartbeat sync failed: ${readableError(err)}")
+                }
             } finally {
                 heartbeatSyncInFlight.set(false)
             }
@@ -169,6 +206,24 @@ class RustMobileCoreBackend(
                         DeviceMutationResultUi.Failure(message)
                     },
                 )
+        }
+
+    override suspend fun renameLocalDevice(newName: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            val outcome = runCatching { runtime.renameLocalDevice(newName) }
+            val canonical = outcome.getOrNull()
+            if (canonical != null) {
+                reloadSnapshotNow(autoSelectFirstOnline = false)
+                _state.update { it.copy(localDeviceName = canonical) }
+                emitBanner("已更新本机名称「$canonical」", isError = false)
+            } else {
+                outcome.exceptionOrNull()?.let { err ->
+                    if (isSessionAuthFailure(err)) {
+                        runCatching { sessionExpiryHandler.handleSyncFailure(err) }
+                    }
+                }
+            }
+            outcome
         }
 
     override suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi =
@@ -496,7 +551,15 @@ class RustMobileCoreBackend(
     /** 立即同步读取「更多」只读列表，不携带任何建连/修改能力。 */
     private fun refreshMoreDevicesNow() {
         runCatching { runtime.listMoreDevices().map { it.toUiInfo() } }
-            .onSuccess { items -> _state.update { it.copy(moreDevices = items) } }
+            .onSuccess { items ->
+                _state.update { cur ->
+                    val localName = items.firstOrNull { it.isLocal }?.name?.trim().orEmpty()
+                    cur.copy(
+                        moreDevices = items,
+                        localDeviceName = localName.ifEmpty { cur.localDeviceName },
+                    )
+                }
+            }
             .onFailure { err -> Log.w("NnDeskCore", "refreshMoreDevicesNow failed: ${readableError(err)}") }
     }
 
@@ -515,15 +578,20 @@ class RustMobileCoreBackend(
     ) {
         runCatching {
             val activeEp = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }?.endpointId
-            val allCards = runtime.listDevices().map { it.toUiCard(activeEp) }
+            // 协程内走 Tokio Reactor 异步快照，避免在宿主线程 block_on 阻塞 SQLite/LAN 发现。
+            val snapshot = runtime.loadDeviceSnapshotAsync()
+            val allCards = snapshot.devices.map { it.toUiCard(activeEp) }
             val savedOrAccount = allCards.filter { it.discoverySource != DiscoverySourceUi.LAN_MDNS }
             val lanOnly = allCards.filter {
                 it.discoverySource == DiscoverySourceUi.LAN_MDNS ||
                     it.lanAddresses.any(::isPrivateOrLocalDirectAddress)
             }
             val recents = runtime.listRecentPeers().map { it.toUiRecent() }
-            val moreDevices = runtime.listMoreDevices().map { it.toUiInfo() }
+            val moreDevices = snapshot.moreDevices.map { it.toUiInfo() }
             val acct = runtime.accountSnapshot()
+            val authoritativeLocalName = runtime.loadSettings().deviceName.trim().ifEmpty {
+                moreDevices.firstOrNull { it.isLocal }?.name.orEmpty()
+            }
 
             _state.update { cur ->
                 val liveSession = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }
@@ -539,6 +607,7 @@ class RustMobileCoreBackend(
                 }
                 cur.copy(
                     localEndpointId = runtime.localEndpointId(),
+                    localDeviceName = authoritativeLocalName.ifEmpty { cur.localDeviceName },
                     devices = savedOrAccount,
                     lanPeers = lanOnly,
                     recentPeers = recents,

@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,6 +22,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.nndesk.mobile.bridge.DeviceCardUi
 import com.nndesk.mobile.theme.NnDeskTheme
@@ -57,14 +60,18 @@ internal fun OfflineActionHintRow(hint: String, onDismiss: () -> Unit) {
 }
 
 /**
- * Wake-on-LAN 网卡物理地址配置弹框。
+ * Wake-on-LAN 网卡物理地址、广播地址与 UDP 端口配置弹框。
+ *
+ * 设计原因：端口在本地先按 `1..65535` 严格校验并内联提示，失败时保留全部草稿（含服务端拒绝），
+ * 避免非法端口穿透到内核或用户输入被重置。
  */
 @Composable
 internal fun WolConfigurationDialog(
     device: DeviceCardUi,
     submitting: Boolean = false,
     errorMessage: String? = null,
-    onSave: (mac: String, broadcast: String) -> Unit,
+    onDraftEdited: () -> Unit = {},
+    onSave: (mac: String, broadcast: String, port: Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = NnDeskTheme.colors
@@ -72,6 +79,10 @@ internal fun WolConfigurationDialog(
     var broadcast by rememberSaveable(device.deviceId) {
         mutableStateOf(device.broadcastAddr ?: "255.255.255.255")
     }
+    var portDraft by rememberSaveable(device.deviceId) {
+        mutableStateOf(defaultWolPortDraft(device.wolPort))
+    }
+    var portLocalError by rememberSaveable(device.deviceId) { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -89,7 +100,10 @@ internal fun WolConfigurationDialog(
                 )
                 OutlinedTextField(
                     value = mac,
-                    onValueChange = { mac = it },
+                    onValueChange = {
+                        mac = it
+                        onDraftEdited()
+                    },
                     singleLine = true,
                     label = { Text("网卡 MAC 地址") },
                     placeholder = { Text("AA:BB:CC:DD:EE:FF") },
@@ -98,13 +112,42 @@ internal fun WolConfigurationDialog(
                 )
                 OutlinedTextField(
                     value = broadcast,
-                    onValueChange = { broadcast = it },
+                    onValueChange = {
+                        broadcast = it
+                        onDraftEdited()
+                    },
                     singleLine = true,
                     label = { Text("广播地址") },
                     placeholder = { Text("255.255.255.255") },
                     textStyle = NnDeskTheme.typography.monoSm.copy(color = colors.foreground),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = portDraft,
+                    onValueChange = {
+                        portDraft = it
+                        portLocalError = null
+                        onDraftEdited()
+                    },
+                    singleLine = true,
+                    enabled = !submitting,
+                    isError = portLocalError != null,
+                    label = { Text("UDP 端口") },
+                    placeholder = { Text(WOL_DEFAULT_PORT.toString()) },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done,
+                    ),
+                    textStyle = NnDeskTheme.typography.monoSm.copy(color = colors.foreground),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (portLocalError != null) {
+                    Text(
+                        text = portLocalError.orEmpty(),
+                        style = NnDeskTheme.typography.xs,
+                        color = colors.danger,
+                    )
+                }
                 if (!errorMessage.isNullOrBlank()) {
                     Text(
                         text = errorMessage,
@@ -117,7 +160,15 @@ internal fun WolConfigurationDialog(
         confirmButton = {
             TextButton(
                 enabled = !submitting,
-                onClick = { onSave(mac, broadcast) },
+                onClick = {
+                    val parsedPort = parseWolPortDraft(portDraft)
+                    if (parsedPort == null) {
+                        portLocalError = WOL_PORT_RANGE_ERROR
+                    } else {
+                        portLocalError = null
+                        onSave(mac, broadcast, parsedPort)
+                    }
+                },
             ) {
                 Text(
                     text = if (submitting) "保存中…" else "保存",

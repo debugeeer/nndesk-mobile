@@ -1,0 +1,152 @@
+// @author kongweiguang
+package com.nndesk.mobile.bridge
+
+import com.nndesk.mobile.core.MobileException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * P0-09 账号 401 过期收敛回归测试：
+ * 1. 前台/手动同步遇到 AuthFailed 时先刷新账号快照，再清理旧账号主机与远端「更多」条目；
+ * 2. 写入统一重新登录提示且保留原服务器地址，普通网络错误不得误触发过期态。
+ */
+class SessionExpiryUiTest {
+
+    private fun deviceInfo(
+        endpointId: String,
+        name: String,
+        isLocal: Boolean,
+    ) = DeviceInfoItemUi(
+        endpointId = endpointId,
+        name = name,
+        kind = if (isLocal) DeviceInfoKindUi.LOCAL_CONTROLLER else DeviceInfoKindUi.DESKTOP_CONTROLLER,
+        platform = if (isLocal) "android" else "windows",
+        online = true,
+        lastSeenEpochSecs = 1_733_500_000L,
+        relayUrl = null,
+        directAddrs = emptyList(),
+        isLocal = isLocal,
+    )
+
+    @Test
+    fun `periodic sync 401 refreshes account snapshot clears stale hosts and sets expiry notice`() = runBlocking {
+        val localDevice = DeviceCardUi(
+            deviceId = "local-saved",
+            endpointId = "local-ep",
+            name = "本地保留设备",
+            discoverySource = DiscoverySourceUi.SAVED,
+        )
+        val staleAccountHost = DeviceCardUi(
+            deviceId = "account-host",
+            endpointId = "host-ep",
+            name = "家里主力台式机",
+            discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+            sameAccountTrusted = true,
+        )
+        val localInfo = deviceInfo("local-ep", "Pixel 9 Pro", isLocal = true)
+        val remoteController = deviceInfo("remote-controller", "家里主力台式机", isLocal = false)
+        val serverUrl = "https://account.example.com"
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                localEndpointId = "local-ep",
+                localDeviceName = "Pixel 9 Pro",
+                devices = listOf(localDevice, staleAccountHost),
+                lanPeers = listOf(staleAccountHost),
+                moreDevices = listOf(localInfo, remoteController),
+                expandedDeviceId = staleAccountHost.deviceId,
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = serverUrl,
+                    username = "kong",
+                    syncedDeviceCount = 1,
+                    syncSummary = "已同步 1 台电脑 · 同账号免密已就绪",
+                    errorMessage = "旧错误",
+                ),
+            ),
+        )
+
+        var reloadCount = 0
+        val handler = AccountSessionExpiryHandler(state) {
+            reloadCount += 1
+            // 模拟内核已撤销会话后重新读取到的权威快照：账号主机被清空，仅保留本地设备与本机条目。
+            state.update { current ->
+                current.copy(
+                    devices = listOf(localDevice),
+                    lanPeers = emptyList(),
+                    moreDevices = listOf(localInfo),
+                    account = AccountStateUi(serverUrl = current.account.serverUrl),
+                )
+            }
+        }
+
+        val handled = handler.handleSyncFailure(MobileException.AuthFailed("令牌已失效"))
+
+        assertTrue(handled)
+        assertEquals(1, reloadCount)
+        val after = state.value
+        assertFalse(after.account.loggedIn)
+        assertEquals("", after.account.username)
+        assertEquals(0, after.account.syncedDeviceCount)
+        assertEquals(serverUrl, after.account.serverUrl)
+        assertEquals(SESSION_EXPIRED_NOTICE, after.account.errorMessage)
+        assertEquals(SESSION_EXPIRED_NOTICE, after.bannerMessage)
+        assertTrue(after.bannerIsError)
+        assertEquals(listOf(localDevice.deviceId), after.devices.map { it.deviceId })
+        assertTrue(after.lanPeers.isEmpty())
+        assertEquals(listOf(localInfo), after.moreDevices)
+        assertTrue(after.moreDevices.all { it.isLocal })
+        assertEquals(null, after.expandedDeviceId)
+
+        // 普通网络错误不触发过期态，也不额外重载快照。
+        val stable = state.value
+        assertFalse(handler.handleSyncFailure(MobileException.Network("连接超时")))
+        assertEquals(1, reloadCount)
+        assertEquals(stable, state.value)
+    }
+
+    @Test
+    fun `expired notice fallback still clears stale account data when snapshot reload fails`() = runBlocking {
+        val staleHost = DeviceCardUi(
+            deviceId = "host-1",
+            endpointId = "ep-host",
+            name = "旧账号主机",
+            discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+        )
+        val localInfo = deviceInfo("local-ep", "本机", isLocal = true)
+        val remoteInfo = deviceInfo("ep-remote", "旧主控端", isLocal = false)
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                devices = listOf(staleHost),
+                moreDevices = listOf(localInfo, remoteInfo),
+                expandedDeviceId = staleHost.deviceId,
+                account = AccountStateUi(loggedIn = true, username = "kong", serverUrl = "https://x"),
+            ),
+        )
+        val handler = AccountSessionExpiryHandler(state) {
+            throw IllegalStateException("snapshot reload failed")
+        }
+
+        assertTrue(handler.handleSyncFailure(IllegalStateException("wrapped", MobileException.AuthFailed("401"))))
+
+        val after = state.value
+        assertTrue(after.devices.isEmpty())
+        assertEquals(listOf(localInfo), after.moreDevices)
+        assertFalse(after.account.loggedIn)
+        assertEquals(SESSION_EXPIRED_NOTICE, after.bannerMessage)
+        assertEquals(SESSION_EXPIRED_NOTICE, after.account.errorMessage)
+        assertEquals(null, after.expandedDeviceId)
+    }
+
+    @Test
+    fun `auth failure detection follows wrapped cause chain`() {
+        assertTrue(isSessionAuthFailure(MobileException.AuthFailed("401")))
+        assertTrue(isSessionAuthFailure(IllegalStateException("wrapper", MobileException.AuthFailed("401"))))
+        assertFalse(isSessionAuthFailure(MobileException.Network("网络不可达")))
+        assertFalse(isSessionAuthFailure(IllegalStateException("普通异常")))
+    }
+}

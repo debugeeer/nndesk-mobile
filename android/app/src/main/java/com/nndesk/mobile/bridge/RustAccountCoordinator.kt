@@ -23,7 +23,15 @@ internal class RustAccountCoordinator(
     private val emitBanner: (message: String, isError: Boolean) -> Unit,
     /** 登录切换或退出后立即重读「更多」只读列表，避免旧账号主控端残留。 */
     private val refreshMoreDevices: () -> Unit = {},
+    /** 可等待的完整快照刷新；401 过期时必须在写入提示前完成账号快照回读。 */
+    private val reloadSnapshotAwaitable: suspend (autoSelectFirstOnline: Boolean) -> Unit = {
+        reloadSnapshot(it)
+    },
 ) {
+
+    private val sessionExpiryHandler = AccountSessionExpiryHandler(state) {
+        reloadSnapshotAwaitable(false)
+    }
 
     /** 探测、登录、注册共用同一代次；任一新操作都使之前的异步结果失效。 */
     private val accountOpGeneration = AtomicLong(0L)
@@ -197,7 +205,7 @@ internal class RustAccountCoordinator(
             if (applied) {
                 result.onSuccess {
                     refreshMoreDevices()
-                    reloadSnapshot(true)
+                    reloadSnapshotAwaitable(true)
                     emitBanner("登录成功，已同步 ${it.syncedHostCount} 台受控电脑", false)
                 }
             }
@@ -332,7 +340,7 @@ internal class RustAccountCoordinator(
             if (applied) {
                 result.onSuccess {
                     refreshMoreDevices()
-                    reloadSnapshot(true)
+                    reloadSnapshotAwaitable(true)
                     emitBanner("注册并登录成功", false)
                 }
             }
@@ -343,15 +351,19 @@ internal class RustAccountCoordinator(
     fun syncAccountDevices() {
         state.update { it.copy(account = it.account.copy(syncing = true, errorMessage = null)) }
         scope.launch {
-            runCatching { runtime.syncAccountDevices() }
-                .onSuccess {
-                    reloadSnapshot(false)
-                    emitBanner("已同步最新电脑列表", false)
-                }
-                .onFailure { err ->
+            val result = runCatching { runtime.syncAccountDevices() }
+            if (result.isSuccess) {
+                reloadSnapshotAwaitable(false)
+                emitBanner("已同步最新电脑列表", false)
+            } else {
+                val err = result.exceptionOrNull()
+                if (err != null && sessionExpiryHandler.handleSyncFailure(err)) {
+                    emitBanner(SESSION_EXPIRED_NOTICE, true)
+                } else {
                     state.update { it.copy(account = it.account.copy(syncing = false)) }
-                    emitBanner(readableError(err), true)
+                    emitBanner(readableError(err ?: IllegalStateException("同步失败")), true)
                 }
+            }
         }
     }
 
@@ -361,7 +373,7 @@ internal class RustAccountCoordinator(
             runCatching { runtime.logoutAccount() }
                 .onSuccess {
                     refreshMoreDevices()
-                    reloadSnapshot(true)
+                    reloadSnapshotAwaitable(true)
                     emitBanner("已退出登录并从服务端解绑本机免密信任", false)
                 }
                 .onFailure { emitBanner(readableError(it), true) }

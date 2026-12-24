@@ -41,6 +41,12 @@ import com.nndesk.mobile.ui.components.SingleInputDialog
 import kotlinx.coroutines.launch
 
 /**
+ * 删除受控主机的诚实确认文案：服务端会持久解除主机绑定，不会在下次同步时自动重新出现。
+ */
+internal const val DELETE_DEVICE_TOMBSTONE_MESSAGE =
+    "删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。"
+
+/**
  * 指挥卡和管理菜单共享本机会话归属，所有远端动作经过同一授权入口。
  */
 @Composable
@@ -315,7 +321,7 @@ internal fun DeviceDetailScreen(
     if (showDeleteConfirm && !activeSessionForThisPeer) {
         ConfirmActionDialog(
             title = "删除设备",
-            message = "确定将「${device.name}」从设备列表中移除吗？移除后仍可通过账号同步或协助口令重新添加。",
+            message = DELETE_DEVICE_TOMBSTONE_MESSAGE,
             confirmLabel = if (deleteSubmitting) "删除中…" else "删除",
             confirmEnabled = !deleteSubmitting,
             errorMessage = deleteError,
@@ -352,12 +358,13 @@ internal fun DeviceDetailScreen(
             device = device,
             submitting = wolSubmitting,
             errorMessage = wolError,
-            onSave = { mac, broadcast ->
+            onDraftEdited = { wolError = null },
+            onSave = { mac, broadcast, port ->
                 if (!wolSubmitting) {
                     wolSubmitting = true
                     wolError = null
                     scope.launch {
-                        when (val result = bridge.configureDeviceWol(device.deviceId, mac, broadcast, device.wolPort)) {
+                        when (val result = bridge.configureDeviceWol(device.deviceId, mac, broadcast, port)) {
                             DeviceMutationResultUi.Success -> {
                                 showWolDialog = false
                                 wolError = null

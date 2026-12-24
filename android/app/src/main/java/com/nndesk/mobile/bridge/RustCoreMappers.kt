@@ -181,6 +181,12 @@ internal object RustCoreMappers {
         } else {
             RegistrationPolicyStateUi(normalizedUrl = normalizedUrl)
         }
+        // 401 过期提示写入后，后续快照刷新仍保持未登录，必须保留该提示直到用户重新登录或换服。
+        val preservedErrorMessage = if (!signedIn && prev.errorMessage == SESSION_EXPIRED_NOTICE) {
+            SESSION_EXPIRED_NOTICE
+        } else {
+            null
+        }
         return prev.copy(
             loggedIn = signedIn,
             serverUrl = resolvedUrl,
@@ -190,7 +196,7 @@ internal object RustCoreMappers {
             lastSyncEpochSecs = lastSyncedUnixSecs,
             authenticating = false,
             syncing = false,
-            errorMessage = null,
+            errorMessage = preservedErrorMessage,
             registration = registration,
         )
     }

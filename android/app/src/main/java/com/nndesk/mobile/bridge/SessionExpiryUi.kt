@@ -1,0 +1,71 @@
+// @author kongweiguang
+package com.nndesk.mobile.bridge
+
+import com.nndesk.mobile.core.MobileException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+
+/** 账号令牌过期（HTTP 401）时向用户展示的统一文案。 */
+internal const val SESSION_EXPIRED_NOTICE = "登录已过期，请重新登录"
+
+/**
+ * 判断异常是否代表账号会话失效。
+ *
+ * 设计原因：Rust 内核以结构化 `MobileException.AuthFailed` 返回 401，某些调用链可能再包一层
+ * `IllegalStateException`/协程异常，因此沿 cause 链查找，避免漏判或误判普通网络抖动。
+ */
+internal fun isSessionAuthFailure(error: Throwable): Boolean {
+    var current: Throwable? = error
+    val visited = HashSet<Throwable>()
+    while (current != null && visited.add(current)) {
+        if (current is MobileException.AuthFailed) return true
+        current = current.cause
+    }
+    return false
+}
+
+/**
+ * 在已经刷新内核快照的基础上兜底清理账号残留并写入过期提示：
+ * - 账号主机与「更多」远端主控端不可继续展示，仅保留本机只读条目与未受影响的本地设备；
+ * - 账号状态回到未登录并展示可恢复的重新登录提示，顶部横幅同步告知。
+ */
+internal fun ConsoleUiState.applySessionExpiredNotice(): ConsoleUiState {
+    val remainingDevices = devices.filterNot { it.discoverySource == DiscoverySourceUi.ACCOUNT_SYNC }
+    return copy(
+        devices = remainingDevices,
+        lanPeers = lanPeers.filterNot { it.discoverySource == DiscoverySourceUi.ACCOUNT_SYNC },
+        moreDevices = moreDevices.filter { it.isLocal },
+        expandedDeviceId = expandedDeviceId?.takeIf { id -> remainingDevices.any { it.deviceId == id } },
+        refreshingDevices = false,
+        account = account.copy(
+            loggedIn = false,
+            username = "",
+            syncedDeviceCount = 0,
+            syncSummary = "",
+            lastSyncEpochSecs = null,
+            probing = false,
+            authenticating = false,
+            syncing = false,
+            errorMessage = SESSION_EXPIRED_NOTICE,
+        ),
+        bannerMessage = SESSION_EXPIRED_NOTICE,
+        bannerIsError = true,
+        bannerFromInitialization = false,
+    )
+}
+
+/**
+ * 统一处理前台同步遇到 401 的 UI 收敛：先刷新内核账号/设备快照，再兜底清理并落盘提示。
+ * 独立成类便于单测直接验证“刷新快照 → 清旧主机 → 账号态与提示”的调用顺序。
+ */
+internal class AccountSessionExpiryHandler(
+    private val state: MutableStateFlow<ConsoleUiState>,
+    private val reloadSnapshot: suspend () -> Unit,
+) {
+    suspend fun handleSyncFailure(error: Throwable): Boolean {
+        if (!isSessionAuthFailure(error)) return false
+        runCatching { reloadSnapshot() }
+        state.update { it.applySessionExpiredNotice() }
+        return true
+    }
+}

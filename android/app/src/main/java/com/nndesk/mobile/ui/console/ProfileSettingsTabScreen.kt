@@ -20,9 +20,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,6 +38,7 @@ import com.nndesk.mobile.BuildConfig
 import com.nndesk.mobile.bridge.ConsoleBridge
 import com.nndesk.mobile.bridge.ConsoleUiState
 import com.nndesk.mobile.bridge.RelayStrategyUi
+import com.nndesk.mobile.bridge.RustCoreMappers.readableError
 import com.nndesk.mobile.bridge.RegistrationModeUi
 import com.nndesk.mobile.bridge.RegistrationPolicy
 import com.nndesk.mobile.bridge.SessionInteractionMode
@@ -48,6 +51,7 @@ import com.nndesk.mobile.ui.components.ConfirmActionDialog
 import com.nndesk.mobile.ui.components.LinkDiagnosisCard
 import com.nndesk.mobile.ui.components.OutlineActionButton
 import com.nndesk.mobile.ui.components.PrimaryActionButton
+import kotlinx.coroutines.launch
 
 /**
  * Tab 3「我的」与设置页：自建 `nndesk-server` 账号同步/吊销退出、远控操控默认偏好与网络诊断。
@@ -62,6 +66,21 @@ fun ProfileSettingsTabScreen(
     val shapes = NnDeskTheme.shapes
     val prefs = state.preferences
     val account = state.account
+    val scope = rememberCoroutineScope()
+    val authoritativeLocalName = state.localDeviceName.ifBlank {
+        state.moreDevices.firstOrNull { it.isLocal }?.name.orEmpty()
+    }
+    var localNameForm by remember(state.localEndpointId) {
+        mutableStateOf(
+            LocalDeviceNameFormState(
+                draft = authoritativeLocalName,
+                authoritativeName = authoritativeLocalName,
+            ),
+        )
+    }
+    LaunchedEffect(state.localEndpointId, authoritativeLocalName) {
+        localNameForm = localNameForm.withAuthoritativeName(authoritativeLocalName)
+    }
 
     var serverUrlDraft by rememberSaveable(account.serverUrl, prefs.serverUrl) {
         mutableStateOf(account.serverUrl.ifEmpty { prefs.serverUrl })
@@ -297,7 +316,75 @@ fun ProfileSettingsTabScreen(
             }
         }
 
-        // 2. 远控与交互默认偏好分组
+        // 2. 本机设备名称（服务端优先写入，失败保留草稿并内联提示）
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shapes.card)
+                .background(colors.surface)
+                .border(1.dp, colors.border, shapes.card)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "本机设备名称",
+                style = NnDeskTheme.typography.heading,
+                color = colors.foreground,
+            )
+            Text(
+                text = if (authoritativeLocalName.isBlank()) {
+                    "当前名称尚未读取"
+                } else {
+                    "当前名称：$authoritativeLocalName"
+                },
+                style = NnDeskTheme.typography.smMedium,
+                color = colors.foreground,
+            )
+            Text(
+                text = "用于同账号设备列表与「更多」只读信息中的本机展示；已登录时以服务端返回名称为准。",
+                style = NnDeskTheme.typography.xs,
+                color = colors.muted,
+            )
+            OutlinedTextField(
+                value = localNameForm.draft,
+                onValueChange = { value ->
+                    localNameForm = localNameForm.withDraft(value)
+                },
+                singleLine = true,
+                enabled = !localNameForm.submitting,
+                isError = localNameForm.errorMessage != null,
+                label = { Text("设备名称") },
+                placeholder = { Text("输入便于识别的手机名称") },
+                textStyle = NnDeskTheme.typography.body.copy(color = colors.foreground),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (!localNameForm.errorMessage.isNullOrBlank()) {
+                Text(
+                    text = localNameForm.errorMessage.orEmpty(),
+                    style = NnDeskTheme.typography.xs,
+                    color = colors.danger,
+                )
+            }
+            PrimaryActionButton(
+                text = if (localNameForm.submitting) "保存中…" else "保存本机名称",
+                enabled = localNameForm.canSubmit,
+                onClick = {
+                    if (localNameForm.submitting) return@PrimaryActionButton
+                    val submittedDraft = localNameForm.draft.trim()
+                    localNameForm = localNameForm.startSubmit()
+                    scope.launch {
+                        val result = bridge.renameLocalDevice(submittedDraft)
+                        localNameForm = result.fold(
+                            onSuccess = { canonical -> localNameForm.completeSuccess(canonical) },
+                            onFailure = { err -> localNameForm.completeFailure(readableError(err)) },
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        // 3. 远控与交互默认偏好分组
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -373,7 +460,7 @@ fun ProfileSettingsTabScreen(
             )
         }
 
-        // 3. 网络、安全与诊断分组
+        // 4. 网络、安全与诊断分组
         Column(
             modifier = Modifier
                 .fillMaxWidth()
