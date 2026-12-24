@@ -37,23 +37,89 @@ impl MobileCoreRuntime {
             .map_err(|err| MobileError::internal(format!("异步任务异常中止：{err}")))?
     }
 
-    /// 后台执行 Wi-Fi ↔ 5G 切网端点重绑与活跃远控会话平滑重连。
+    /// 后台单飞合并执行 Wi-Fi ↔ 5G 切网端点重绑与活跃远控会话平滑重连：
+    /// 连续切网通知仅推进 `network_change_epoch`，由唯一在途任务循环收敛至最新网络，
+    /// 避免并发 `force_rebind` 互相销毁新端点；重绑完成后立即经 `network_ready_notify` 0ms 唤醒等待中的重连循环。
     pub(crate) fn handle_network_changed_bg(self: Arc<Self>) {
+        use std::sync::atomic::Ordering;
+
+        struct NetworkChangeInFlightGuard {
+            runtime: Arc<MobileCoreRuntime>,
+            armed: bool,
+        }
+        impl Drop for NetworkChangeInFlightGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.runtime
+                        .network_change_in_flight
+                        .store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        // Dekker 协议双向均使用 SeqCst，避免 ARM64 StoreLoad 重排导致尾部切网通知丢失。
+        self.network_change_epoch.fetch_add(1, Ordering::SeqCst);
+        if self.network_change_in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.diagnostics.record(
             "network",
-            "收到宿主网络切换通知，启动端点重绑与会话平滑重连",
+            "收到宿主网络切换通知，启动单飞端点重绑与会话平滑重连",
         );
         let rt_clone = Arc::clone(&self);
         self.tokio_rt.spawn(async move {
-            rt_clone.lightweight_pool.clear_all().await;
-            let (policy, hint) = rt_clone.effective_relay_policy_and_hint();
-            if let Err(err) = rt_clone.transport_hub.force_rebind(policy, hint).await {
+            let mut guard = NetworkChangeInFlightGuard {
+                runtime: Arc::clone(&rt_clone),
+                armed: true,
+            };
+            loop {
+                let observed_epoch = rt_clone.network_change_epoch.load(Ordering::SeqCst);
+                let pre_rebind_sessions: Vec<(
+                    Arc<MobileRemoteSession>,
+                    nndesk_domain::SessionGeneration,
+                )> = rt_clone
+                    .live_sessions()
+                    .into_iter()
+                    .map(|sess| {
+                        let generation = sess.orchestrator.snapshot().generation;
+                        (sess, generation)
+                    })
+                    .collect();
+                rt_clone.lightweight_pool.clear_all().await;
+                let (policy, hint) = rt_clone.effective_relay_policy_and_hint();
+                if let Err(err) = rt_clone.transport_hub.force_rebind(policy, hint).await {
+                    rt_clone
+                        .diagnostics
+                        .record("network", format!("切网重绑端点异常：{err}"));
+                }
+                // 先推进已重绑代次再唤醒等待者，消除退避循环中的 lost-wakeup 窗口。
                 rt_clone
-                    .diagnostics
-                    .record("network", format!("切网重绑端点异常：{err}"));
-            }
-            for sess in rt_clone.live_sessions() {
-                let _ = sess.trigger_network_reconnect().await;
+                    .network_rebound_epoch
+                    .fetch_add(1, Ordering::SeqCst);
+                rt_clone.network_ready_notify.notify_waiters();
+                for (sess, old_gen) in pre_rebind_sessions {
+                    crate::session::network_reconnect::spawn_network_auto_reconnect(
+                        sess,
+                        Some(old_gen),
+                    );
+                }
+                if rt_clone.network_change_epoch.load(Ordering::SeqCst) == observed_epoch {
+                    guard.armed = false;
+                    rt_clone
+                        .network_change_in_flight
+                        .store(false, Ordering::SeqCst);
+                    if rt_clone.network_change_epoch.load(Ordering::SeqCst) == observed_epoch {
+                        break;
+                    }
+                    // 在释放单飞标志前又有新切网到来：尝试重新接管，避免尾部通知丢失。
+                    if rt_clone
+                        .network_change_in_flight
+                        .swap(true, Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    guard.armed = true;
+                }
             }
         });
     }

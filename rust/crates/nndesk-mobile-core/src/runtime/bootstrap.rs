@@ -145,6 +145,10 @@ impl MobileCoreRuntime {
             account: Arc::clone(&account),
             lightweight_pool: Arc::new(LightweightTransportPool::new()),
             active_sessions: Mutex::new(BTreeMap::new()),
+            network_change_epoch: std::sync::atomic::AtomicU64::new(0),
+            network_rebound_epoch: std::sync::atomic::AtomicU64::new(0),
+            network_change_in_flight: std::sync::atomic::AtomicBool::new(false),
+            network_ready_notify: Arc::new(tokio::sync::Notify::new()),
         });
 
         let bg_rt = Arc::clone(&runtime);
