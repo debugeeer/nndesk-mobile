@@ -669,7 +669,7 @@ class RustSessionTerminalReconnectTest {
         }
     }
 
-    /** 验证 [GenerationStateGate] 在并发换代与关闭下原子拒绝过期代次提交。 */
+    /** 验证 [GenerationStateGate] 在并发换代、句柄原子绑定与关闭下严格拒绝过期代次提交。 */
     @Test
     fun `generation state gate atomically rejects stale commits under concurrent rollover`() {
         val state = MutableStateFlow(RemoteSessionUiState(phase = SessionLifecyclePhase.IDLE))
@@ -680,6 +680,10 @@ class RustSessionTerminalReconnectTest {
         val gen1 = requireNotNull(
             gate.beginNewGeneration { it.copy(phase = SessionLifecyclePhase.STREAMING, bannerMessage = null) },
         )
+        assertTrue(gate.updateIfLive(gen1) { it.copy(bannerMessage = "gen1-initial") })
+        staleWrites.incrementAndGet()
+
+        val rolledOver = AtomicBoolean(false)
         val workersReady = CountDownLatch(4)
         val startRace = CountDownLatch(1)
         val workersDone = CountDownLatch(4)
@@ -688,11 +692,13 @@ class RustSessionTerminalReconnectTest {
                 workersReady.countDown()
                 startRace.await(2, TimeUnit.SECONDS)
                 repeat(200) {
-                    if (gate.updateIfLive(gen1) { cur -> cur.copy(bannerMessage = "stale") }) {
-                        staleWrites.incrementAndGet()
-                        if (gate.currentGeneration() != gen1) {
-                            acceptedAfterRollover.set(true)
+                    if (gate.updateIfLive(gen1) { cur ->
+                            // lambda 在 gate.lock 内执行；若此时已换代，则说明原子守卫失效
+                            if (rolledOver.get()) acceptedAfterRollover.set(true)
+                            cur.copy(bannerMessage = "stale")
                         }
+                    ) {
+                        staleWrites.incrementAndGet()
                     }
                 }
                 workersDone.countDown()
@@ -700,23 +706,54 @@ class RustSessionTerminalReconnectTest {
         }
         assertTrue(workersReady.await(2, TimeUnit.SECONDS))
         startRace.countDown()
-        val gen2 = requireNotNull(
-            gate.beginNewGeneration {
-                it.copy(
-                    phase = SessionLifecyclePhase.STREAMING,
-                    bannerMessage = null,
-                    errorMessage = null,
-                    seenAdjustmentReasons = emptySet(),
-                    pendingAdjustmentReasons = emptyList(),
-                )
-            },
+        var boundHandle = "none"
+        val rollover = requireNotNull(
+            gate.beginNewGenerationWithReset(
+                onLocked = {
+                    rolledOver.set(true)
+                    val prev = boundHandle
+                    boundHandle = "gen2-handle"
+                    prev
+                },
+                resetTransform = {
+                    it.copy(
+                        phase = SessionLifecyclePhase.STREAMING,
+                        bannerMessage = null,
+                        errorMessage = null,
+                        seenAdjustmentReasons = emptySet(),
+                        pendingAdjustmentReasons = emptyList(),
+                    )
+                },
+            ),
         )
+        val gen2 = rollover.first
+        assertEquals("none", rollover.second)
         assertTrue(workersDone.await(2, TimeUnit.SECONDS))
         assertTrue(gen2 > gen1)
+        assertTrue("至少存在一次换代前的合法写入", staleWrites.get() >= 1)
+        assertFalse("换代后绝不得接受旧代次提交", acceptedAfterRollover.get())
         assertNull("换代后绝不得被旧代次写入 stale 横幅", state.value.bannerMessage)
+
+        // 验证 commitIfLiveAndRun 在 G1 被 G2 超越后，绝不执行绑定回调覆盖 G2 句柄
+        var gen1CallbackRan = false
+        assertFalse(
+            gate.commitIfLiveAndRun(
+                gen = gen1,
+                transform = { it.copy(bannerMessage = "gen1-late") },
+                onCommittedLocked = {
+                    gen1CallbackRan = true
+                    boundHandle = "gen1-handle"
+                },
+            ),
+        )
+        assertFalse(gen1CallbackRan)
+        assertEquals("gen2-handle", boundHandle)
+        assertNull(state.value.bannerMessage)
 
         assertTrue(gate.close { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) })
         assertFalse(gate.updateIfLive(gen2) { it.copy(bannerMessage = "after-close") })
+        assertFalse(gate.runIfLiveLocked(gen2) { boundHandle = "after-close" })
+        assertEquals("gen2-handle", boundHandle)
         assertNull(gate.beginNewGeneration { it })
         assertEquals(SessionLifecyclePhase.CLOSED, state.value.phase)
         assertNull(state.value.bannerMessage)

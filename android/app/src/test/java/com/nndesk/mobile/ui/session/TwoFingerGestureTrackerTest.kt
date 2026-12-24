@@ -336,7 +336,7 @@ class TwoFingerGestureTrackerTest {
         }.`when`(ctrl).sendMouseWheel(anyInt(), anyInt(), anyBoolean())
         val transforms = mutableListOf<ViewportTransform>()
 
-        // 1. 捏合 100 -> 104 -> 108 -> 112dp（判定期带 0 -> 4 -> 8dp 质心移动形成真实速度样本），锁定前断言速度有效再验证锁定时清零并回放 1.12x
+        // 1. 捏合 100 -> 104 -> 108 -> 112dp（40L 时若未清零，速度为 4dp/24ms=166.67dp/s > 140dp/s）
         val center = 500f
         fun feedSpan(spanDp: Float, t: Long, cyOffsetDp: Float = 0f) {
             val half = spanDp * 0.5f * density
@@ -350,13 +350,13 @@ class TwoFingerGestureTrackerTest {
         assertTrue(transforms.isEmpty())
         assertNotNull("锁定缩放前必须存在真实速度样本，防止空测假阳性", refs.scrollVelocityTracker.computeLaunchVelocity(32L))
         assertNull(refs.wheelAccumulator.consumePanDelta(0f, 0.2f * density, density))
-        feedSpan(112f, 48L, cyOffsetDp = 8f)
+        feedSpan(112f, 40L, cyOffsetDp = 8f)
         assertEquals(TwoFingerIntent.CanvasZoomPan, tracker.intent)
         assertEquals(1.12f, transforms.single().zoom, 0.002f)
         // 锁定缩放后继续平行移动仍保持 CanvasZoomPan，且滚轮余量与速度已清零
-        assertNull(refs.scrollVelocityTracker.computeLaunchVelocity(48L))
+        assertNull("40L 下若未清零会达到 166.67dp/s，必须为 null", refs.scrollVelocityTracker.computeLaunchVelocity(40L))
         assertNull(refs.wheelAccumulator.consumePanDelta(0f, 0.2f * density, density))
-        feedSpan(112f, 64L, cyOffsetDp = 24f)
+        feedSpan(112f, 56L, cyOffsetDp = 24f)
         assertEquals(TwoFingerIntent.CanvasZoomPan, tracker.intent)
         assertTrue(wheelEvents.isEmpty())
 
@@ -537,6 +537,62 @@ class TwoFingerGestureTrackerTest {
         val fastVel = refs.scrollVelocityTracker.computeLaunchVelocity(52L)
         assertNotNull("快速甩动 16ms/10dp 应正常起滑", fastVel)
         assertTrue("实际速度=${fastVel!!.vyDpPerSec}", fastVel.vyDpPerSec > 500.0)
+    }
+
+    /** 验证 `SCROLL` 模式下键盘遮挡不阻断判定期锚点与首段滚轮回放，且恢复首帧 `hasValidAnchor()` 为 `false`。 */
+    @Test
+    fun `scroll pre move collection ignores keyboard occlusion and preserves first segment replay`() {
+        assertTrue(
+            shouldCollectSingleTouchScrollPreMove(
+                mode = SessionInteractionMode.SCROLL,
+                allowRemote = true,
+                longPressDragArmed = false,
+            ),
+        )
+        assertFalse(
+            shouldCollectSingleTouchScrollPreMove(
+                mode = SessionInteractionMode.SCROLL,
+                allowRemote = true,
+                longPressDragArmed = true,
+            ),
+        )
+        assertFalse(
+            shouldCollectSingleTouchScrollPreMove(
+                mode = SessionInteractionMode.SCROLL,
+                allowRemote = false,
+                longPressDragArmed = false,
+            ),
+        )
+        assertFalse(
+            shouldCollectSingleTouchScrollPreMove(
+                mode = SessionInteractionMode.TOUCH,
+                allowRemote = true,
+                longPressDragArmed = false,
+            ),
+        )
+
+        val refs = TouchGestureRuntimeRefs()
+        val tracker = SingleTouchScrollTracker()
+        val wheels = mutableListOf<Pair<Int, Int>>()
+        val canCollect = shouldCollectSingleTouchScrollPreMove(
+            mode = SessionInteractionMode.SCROLL,
+            allowRemote = true,
+            longPressDragArmed = false,
+        )
+        tracker.onDown(100f, 100f, refs, allowRemote = true)
+        assertTrue(tracker.hasValidAnchor())
+        tracker.onPreScrollMove(100f, 100f + 3f * density, 16L, density, canCollect, refs)
+        tracker.onPreScrollMove(100f, 100f + 7f * density, 32L, density, canCollect, refs)
+        assertTrue(tracker.hasValidAnchor())
+        tracker.onScrollMove(100f, 100f + 10f * density, 48L, density, justEntered = true, allowRemote = true, refs = refs) { wx, wy ->
+            wheels += wx to wy
+        }
+        assertEquals(1, wheels.size)
+        assertTrue("键盘遮挡下 SCROLL 首段 10dp 应约 35 微步，实际=${wheels[0].second}", wheels[0].second in 34..36)
+
+        // 禁用期失效后 hasValidAnchor() 为 false，供上层跳过恢复首帧无语义定位移动
+        tracker.onPreScrollMove(100f, 100f + 110f * density, 64L, density, canCollectScroll = false, refs = refs)
+        assertFalse(tracker.hasValidAnchor())
     }
 
     /** 统一调用 [TwoFingerGestureTracker.onFrameWithIds]，减少测试样板并固定视口与密度条件。 */

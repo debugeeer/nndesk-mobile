@@ -433,6 +433,18 @@ internal class TwoFingerGestureTracker {
 }
 
 /**
+ * 判断单指 `SCROLL` 判定期（尚未超过 `8dp` 门槛）是否应继续采集速度与维护滚轮锚点。
+ *
+ * 设计原因：`SCROLL` 模式下超过 `8dp` 时滚动优先于键盘遮挡平移，
+ * 因此判定期不得因 `keyboardOccluding == true` 提前失效锚点而吞掉首段滚轮位移。
+ */
+internal fun shouldCollectSingleTouchScrollPreMove(
+    mode: SessionInteractionMode,
+    allowRemote: Boolean,
+    longPressDragArmed: Boolean,
+): Boolean = mode == SessionInteractionMode.SCROLL && allowRemote && !longPressDragArmed
+
+/**
  * 单指 `SCROLL` 模式的判定期速度采集与首段位移回放器。
  *
  * 设计原因：把首段位移回放与逐帧速度隔离逻辑从 `TouchGestureEngine` Compose 协程循环抽离，
@@ -444,6 +456,9 @@ internal class SingleTouchScrollTracker {
     private var prevX: Float = 0f
     private var prevY: Float = 0f
     private var anchorValid: Boolean = false
+
+    /** 当前是否持有可用于定位光标与首段回放的有效滚动锚点。 */
+    fun hasValidAnchor(): Boolean = anchorValid
 
     /** 单指按下时记录锚点并重置滚轮余量与速度采样；若远端输入被禁用则标记锚点待重锚。 */
     fun onDown(x: Float, y: Float, refs: TouchGestureRuntimeRefs, allowRemote: Boolean = true) {

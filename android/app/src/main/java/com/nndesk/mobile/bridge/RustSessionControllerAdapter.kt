@@ -62,22 +62,35 @@ internal class GenerationStateGate(
 
     /** 若未关闭则原子递增代次并提交新代次重置状态；已关闭返回 `null`。 */
     fun beginNewGeneration(resetTransform: (RemoteSessionUiState) -> RemoteSessionUiState): Long? =
-        synchronized(lock) {
-            if (closed) return null
-            generation += 1L
-            mutableState.update(resetTransform)
-            generation
-        }
+        beginNewGenerationWithReset(onLocked = {}, resetTransform = resetTransform)?.first
 
-    /** 幂等关闭会话：同一临界区内原子置位 `closed`、递增代次并提交关闭状态。 */
-    fun close(closeTransform: (RemoteSessionUiState) -> RemoteSessionUiState): Boolean =
-        synchronized(lock) {
-            if (closed) return false
-            closed = true
-            generation += 1L
-            mutableState.update(closeTransform)
-            true
-        }
+    /**
+     * 若未关闭则在同一临界区内原子递增代次、执行纯内存换代动作 [onLocked]（如摘除旧 `connectJob` 与旧句柄）
+     * 并提交新代次重置状态；锁序固定为 `stateGate.lock -> surfaceSlot.lock`，严禁锁内调用 JNI 或挂起函数。
+     */
+    fun <R> beginNewGenerationWithReset(
+        onLocked: () -> R,
+        resetTransform: (RemoteSessionUiState) -> RemoteSessionUiState,
+    ): Pair<Long, R>? = synchronized(lock) {
+        if (closed) return null
+        generation += 1L
+        val captured = onLocked()
+        mutableState.update(resetTransform)
+        generation to captured
+    }
+
+    /** 幂等关闭会话：同一临界区内原子置位 `closed`、递增代次、执行纯内存清理并提交关闭状态。 */
+    fun close(
+        onClosedLocked: () -> Unit = {},
+        closeTransform: (RemoteSessionUiState) -> RemoteSessionUiState,
+    ): Boolean = synchronized(lock) {
+        if (closed) return false
+        closed = true
+        generation += 1L
+        onClosedLocked()
+        mutableState.update(closeTransform)
+        true
+    }
 
     /** 串行提交与代次无关的本地状态更新（如关闭横幅、横竖屏锁、结束重试标记）。 */
     fun updateLocal(transform: (RemoteSessionUiState) -> RemoteSessionUiState) {
@@ -93,9 +106,27 @@ internal class GenerationStateGate(
     fun updateIfLive(
         gen: Long,
         transform: (RemoteSessionUiState) -> RemoteSessionUiState,
+    ): Boolean = commitIfLiveAndRun(gen = gen, transform = transform, onCommittedLocked = {})
+
+    /**
+     * 在同一临界区内原子核验 `gen` 存活、提交状态并执行纯内存绑定动作 [onCommittedLocked]
+     * （例如安装 `surfaceSlot` 会话句柄与监听器句柄引用），消除状态已提交但句柄被旧代次覆盖的窗口。
+     */
+    fun commitIfLiveAndRun(
+        gen: Long,
+        transform: (RemoteSessionUiState) -> RemoteSessionUiState,
+        onCommittedLocked: () -> Unit,
     ): Boolean = synchronized(lock) {
         if (closed || gen != generation) return false
         mutableState.update(transform)
+        onCommittedLocked()
+        true
+    }
+
+    /** 仅在 `gen` 仍为当前活跃代次时执行纯内存动作（如登记当前 `connectJob`）。 */
+    fun runIfLiveLocked(gen: Long, action: () -> Unit): Boolean = synchronized(lock) {
+        if (closed || gen != generation) return false
+        action()
         true
     }
 
@@ -226,36 +257,47 @@ internal class RustSessionControllerAdapter(
     }
 
     /**
-     * 换代并以给定参数全新建连，同时在同一临界区内清空上一代次的横幅提示、光标形状与协商原因去重历史。
+     * 换代并以给定参数全新建连，同时在同一临界区内完成代次递增、摘除旧 `connectJob` / 旧句柄与状态重置。
      *
-     * 设计原因：代次递增与状态重置原子绑定，确保旧会话迟到的快照或失败回读无法在换代窗口内混入新代次；
-     * 旧句柄（含已 `cancelled` 的 FAILED 句柄）在换代后经 [retireSession] 回收。
+     * 设计原因：锁序固定为 `stateGate.lock -> surfaceSlot.lock` 且锁内仅操作内存字段，
+     * 防止并发 `startConnection()` 误取消新任务或旧代次在状态提交后覆盖新代次句柄。
      */
     private fun startConnection(request: MobileConnectRequest) {
-        val gen = stateGate.beginNewGeneration { current ->
-            current.copy(
-                phase = SessionLifecyclePhase.CONNECTING_TRANSPORT,
-                bannerMessage = null,
-                errorMessage = null,
-                reconnectAttempt = 0,
-                seenAdjustmentReasons = emptySet(),
-                pendingAdjustmentReasons = emptyList(),
-                cursor = current.cursor.copy(
-                    shapeId = 0L,
-                    visible = false,
-                    width = 0,
-                    height = 0,
-                    hotspotX = 0,
-                    hotspotY = 0,
-                    rgbaBytes = ByteArray(0),
-                ),
-            )
-        } ?: return
-        connectJob?.cancel()
-        lastConnectRequest = request
+        val started = stateGate.beginNewGenerationWithReset(
+            onLocked = {
+                val previousJob = connectJob
+                connectJob = null
+                val previousSession = detachCurrentSession()
+                lastConnectRequest = request
+                previousJob to previousSession
+            },
+            resetTransform = { current ->
+                current.copy(
+                    phase = SessionLifecyclePhase.CONNECTING_TRANSPORT,
+                    bannerMessage = null,
+                    errorMessage = null,
+                    reconnectAttempt = 0,
+                    seenAdjustmentReasons = emptySet(),
+                    pendingAdjustmentReasons = emptyList(),
+                    cursor = current.cursor.copy(
+                        shapeId = 0L,
+                        visible = false,
+                        width = 0,
+                        height = 0,
+                        hotspotX = 0,
+                        hotspotY = 0,
+                        rgbaBytes = ByteArray(0),
+                    ),
+                )
+            },
+        ) ?: return
+        val (gen, previous) = started
+        val (previousJob, previousSession) = previous
+        previousJob?.cancel()
         elevation.reset()
-        detachCurrentSession()?.let { retireSession(it, "superseded_by_new_connect") }
-        connectJob = scope.launch {
+        previousSession?.let { retireSession(it, "superseded_by_new_connect") }
+
+        val newJob = scope.launch {
             val listener = GenerationListener(gen)
             runCatching {
                 connectSessionFn(request, listener)
@@ -266,22 +308,21 @@ internal class RustSessionControllerAdapter(
                     return@onSuccess
                 }
                 val snap = session.snapshot()
-                // snapshot() 可能跨越换代或关闭边界；尚未安装进 surfaceSlot 前回收不干扰新代次音视频。
-                if (!stateGate.updateIfLive(gen) { snap.mergeIntoUiState(it) }) {
+                // 在 stateGate.lock -> surfaceSlot.lock 内原子绑定 UI 状态与会话句柄，彻底消除 G1 覆盖 G2 句柄及误停音频窗口。
+                val committed = stateGate.commitIfLiveAndRun(
+                    gen = gen,
+                    transform = { snap.mergeIntoUiState(it) },
+                    onCommittedLocked = {
+                        surfaceSlot.setSession(session)
+                        listener.sessionRef.set(session)
+                    },
+                )
+                if (!committed) {
                     retireSession(session, "superseded_during_snapshot", shutdownMedia = false)
                     onStaleResultDropped()
                     return@onSuccess
                 }
-                surfaceSlot.setSession(session)
-                listener.sessionRef.set(session)
-                if (!stateGate.isLive(gen)) {
-                    if (surfaceSlot.takeSessionIfSame(session)) {
-                        retireSession(session, "superseded_after_snapshot")
-                    }
-                    onStaleResultDropped()
-                    return@onSuccess
-                }
-                rememberConfirmedAuth(snap)
+                rememberConfirmedAuth(gen, snap)
                 if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) {
                     onTerminalFailure(gen, session)
                     return@onSuccess
@@ -304,6 +345,9 @@ internal class RustSessionControllerAdapter(
                     onStaleResultDropped()
                 }
             }
+        }
+        if (!stateGate.runIfLiveLocked(gen) { connectJob = newJob }) {
+            newJob.cancel()
         }
     }
 
@@ -560,14 +604,18 @@ internal class RustSessionControllerAdapter(
         stateGate.updateLocal { RustCoreMappers.dismissBannerState(it) }
     }
 
-    /** 将内核确认的获胜模式写回重连请求；仅在变化时通知缓存，避免重复副作用。 */
-    private fun rememberConfirmedAuth(snapshot: MobileSessionSnapshot) {
-        if (lastConnectRequest.authKind == snapshot.authKind && !lastConnectRequest.allowUnattendedFallback) return
-        lastConnectRequest = lastConnectRequest.copy(
-            authKind = snapshot.authKind,
-            allowUnattendedFallback = false,
-        )
-        onAuthKindConfirmed(snapshot.authKind)
+    /** 将内核确认的获胜模式写回当前活跃代次的重连请求；在 `stateGate.lock` 内防旧代次覆盖，锁外通知缓存。 */
+    private fun rememberConfirmedAuth(gen: Long, snapshot: MobileSessionSnapshot) {
+        var shouldNotify = false
+        stateGate.runIfLiveLocked(gen) {
+            if (lastConnectRequest.authKind == snapshot.authKind && !lastConnectRequest.allowUnattendedFallback) return@runIfLiveLocked
+            lastConnectRequest = lastConnectRequest.copy(
+                authKind = snapshot.authKind,
+                allowUnattendedFallback = false,
+            )
+            shouldNotify = true
+        }
+        if (shouldNotify) onAuthKindConfirmed(snapshot.authKind)
     }
 
     /**
@@ -591,7 +639,7 @@ internal class RustSessionControllerAdapter(
                         onStaleResultDropped()
                         return@onSuccess
                     }
-                    rememberConfirmedAuth(snap)
+                    rememberConfirmedAuth(gen, snap)
                     if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) startConnection(lastConnectRequest)
                 }
                 .onFailure {
@@ -617,15 +665,24 @@ internal class RustSessionControllerAdapter(
         }
     }
 
-    /** 原子关闭会话、递增代次并清空暂存的调整原因，确保退出后不会再弹出延迟横幅或混入旧快照。 */
+    /** 原子关闭会话、递增代次、摘除旧任务与句柄并清空暂存原因，确保退出后不会再弹出延迟横幅或混入旧快照。 */
     override fun disconnect() {
-        if (!stateGate.close { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) }) return
-        connectJob?.cancel()
+        var oldConnectJob: Job? = null
+        var session: MobileRemoteSessionInterface? = null
+        val closedNow = stateGate.close(
+            onClosedLocked = {
+                oldConnectJob = connectJob
+                connectJob = null
+                session = detachCurrentSession()
+            },
+            closeTransform = { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) },
+        )
+        if (!closedNow) return
+        oldConnectJob?.cancel()
         timerJob?.cancel()
         controlQueue.close()
         audioPump.shutdown()
         detachSurface()
-        val session = detachCurrentSession()
         onForegroundStateChanged(false, null, false)
         onSessionClosed(this)
 
@@ -649,7 +706,7 @@ internal class RustSessionControllerAdapter(
                 onStaleResultDropped()
                 return
             }
-            rememberConfirmedAuth(snapshot)
+            rememberConfirmedAuth(gen, snapshot)
             if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) {
                 onTerminalFailure(gen, sessionRef.get())
                 return

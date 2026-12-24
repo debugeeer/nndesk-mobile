@@ -440,12 +440,16 @@ fun TouchGestureEngine(
                                                         }
                                                     }
                                                     mode == SessionInteractionMode.SCROLL && allowRemote -> {
+                                                        val hadValidAnchor = singleScroll.hasValidAnchor()
                                                         singleTouchScrolling = true
                                                         justEnteredSingleScroll = true
-                                                        geo.containerToUnit(singleDownX, singleDownY, true)?.let { (u, v) ->
-                                                            latestOnCursorMoved.value(u, v)
-                                                            val s = SessionNormalizedCoord.fromUnit(u, v)
-                                                            ctrl.sendMouseMove(dispId, s.x, s.y)
+                                                        // 恢复首帧无有效锚点时跳过定位移动，避免既不发滚轮却先发出一笔无语义鼠标移动
+                                                        if (hadValidAnchor) {
+                                                            geo.containerToUnit(singleDownX, singleDownY, true)?.let { (u, v) ->
+                                                                latestOnCursorMoved.value(u, v)
+                                                                val s = SessionNormalizedCoord.fromUnit(u, v)
+                                                                ctrl.sendMouseMove(dispId, s.x, s.y)
+                                                            }
                                                         }
                                                     }
                                                     keyboardOccluding -> {
@@ -484,7 +488,11 @@ fun TouchGestureEngine(
                                                     y = y,
                                                     nowMs = nowMs,
                                                     density = density,
-                                                    canCollectScroll = allowRemote && !singleTouchLongPressDragArmed && !keyboardOccluding,
+                                                    canCollectScroll = shouldCollectSingleTouchScrollPreMove(
+                                                        mode = mode,
+                                                        allowRemote = allowRemote,
+                                                        longPressDragArmed = singleTouchLongPressDragArmed,
+                                                    ),
                                                     refs = refs,
                                                 )
                                             }
