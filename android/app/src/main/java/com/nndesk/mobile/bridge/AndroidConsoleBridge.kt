@@ -34,11 +34,13 @@ interface MobileRuntimeBackend {
     fun onServerUrlDraftChanged(serverUrl: String) {}
     fun setLanDiscoveryEnabled(enabled: Boolean)
     fun refreshDevices()
-    fun renameDevice(deviceId: String, newName: String)
-    fun setDeviceFavorite(deviceId: String, favorite: Boolean)
-    fun configureDeviceWol(deviceId: String, macAddress: String, broadcastAddr: String, port: Int)
-    fun wakeDevice(deviceId: String)
-    fun deleteDevice(deviceId: String)
+    /** 前台静默心跳同步：只刷新账号设备与「更多」列表，失败不弹错误提示。 */
+    fun refreshAccountHeartbeatAndDevices()
+    suspend fun renameDevice(deviceId: String, newName: String): DeviceMutationResultUi
+    suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi
+    suspend fun configureDeviceWol(deviceId: String, macAddress: String, broadcastAddr: String, port: Int): DeviceMutationResultUi
+    suspend fun wakeDevice(deviceId: String): DeviceMutationResultUi
+    suspend fun deleteDevice(deviceId: String): DeviceMutationResultUi
     fun triggerRemotePower(device: DeviceCardUi, command: RemotePowerCommand, pinOrPassword: String = "")
     fun parseAssistInput(rawText: String): ParsedAssistInputUi
     fun toggleRecentPeerFavorite(endpointId: String)
@@ -217,6 +219,18 @@ class AndroidConsoleBridge(
         if (current != null) action(current) else ensureBackendInitializedAsync { action(it) }
     }
 
+    /** 写操作等待后端返回真实结果；初始化未完成时给出可读失败而不做乐观成功。 */
+    private suspend fun mutateWithBackend(
+        action: suspend (MobileRuntimeBackend) -> DeviceMutationResultUi,
+    ): DeviceMutationResultUi {
+        val current = backendRef
+        if (current != null) return action(current)
+        ensureBackendInitializedAsync()
+        val message = unavailableBackendMessage()
+        postBanner(message, isError = true, fromInitialization = true)
+        return DeviceMutationResultUi.Failure(message)
+    }
+
     fun onSystemNetworkChanged() {
         syncMulticastAndLanState()
         backendRef?.onNetworkChanged() ?: ensureBackendInitializedAsync()
@@ -224,23 +238,30 @@ class AndroidConsoleBridge(
 
     override fun refreshDevices() = withBackendOrRetry { it.refreshDevices() }
 
+    override fun refreshAccountHeartbeatAndDevices() {
+        backendRef?.refreshAccountHeartbeatAndDevices()
+    }
+
     override fun toggleExpandedDevice(deviceId: String) {
         _state.update { cur ->
             cur.copy(expandedDeviceId = if (cur.expandedDeviceId == deviceId) null else deviceId)
         }
     }
 
-    override fun renameDevice(deviceId: String, newName: String) =
-        withBackendOrRetry { it.renameDevice(deviceId, newName) }
+    override suspend fun renameDevice(deviceId: String, newName: String): DeviceMutationResultUi =
+        mutateWithBackend { it.renameDevice(deviceId, newName) }
 
-    override fun setDeviceFavorite(deviceId: String, favorite: Boolean) =
-        withBackendOrRetry { it.setDeviceFavorite(deviceId, favorite) }
+    override suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi =
+        mutateWithBackend { it.setDeviceFavorite(deviceId, favorite) }
 
-    override fun configureDeviceWol(deviceId: String, macAddress: String, broadcastAddr: String, port: Int) =
-        withBackendOrRetry { it.configureDeviceWol(deviceId, macAddress, broadcastAddr, port) }
+    override suspend fun configureDeviceWol(deviceId: String, macAddress: String, broadcastAddr: String, port: Int): DeviceMutationResultUi =
+        mutateWithBackend { it.configureDeviceWol(deviceId, macAddress, broadcastAddr, port) }
 
-    override fun wakeDevice(deviceId: String) = withBackendOrRetry { it.wakeDevice(deviceId) }
-    override fun deleteDevice(deviceId: String) = withBackendOrRetry { it.deleteDevice(deviceId) }
+    override suspend fun wakeDevice(deviceId: String): DeviceMutationResultUi =
+        mutateWithBackend { it.wakeDevice(deviceId) }
+
+    override suspend fun deleteDevice(deviceId: String): DeviceMutationResultUi =
+        mutateWithBackend { it.deleteDevice(deviceId) }
 
     override fun triggerRemotePower(device: DeviceCardUi, command: RemotePowerCommand, pinOrPassword: String) =
         withBackendOrRetry { it.triggerRemotePower(device, command, pinOrPassword) }

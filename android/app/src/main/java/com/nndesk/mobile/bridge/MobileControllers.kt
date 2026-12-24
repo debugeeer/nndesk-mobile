@@ -368,28 +368,33 @@ interface ConsoleBridge {
     /** 静默刷新已保存设备、云同步设备与局域网在线状态，不产生占位骨架抖动。 */
     fun refreshDevices()
 
+    /**
+     * 前台账号心跳与设备列表静默同步：单次并发保护，失败只记日志不弹错误提示。
+     */
+    fun refreshAccountHeartbeatAndDevices() {}
+
     /** 展开或收起设备页中的指定设备动作卡片。 */
     fun toggleExpandedDevice(deviceId: String)
 
-    /** 重命名已保存设备。 */
-    fun renameDevice(deviceId: String, newName: String)
+    /** 重命名已保存设备；服务端优先，失败返回可读错误且不关闭弹窗。 */
+    suspend fun renameDevice(deviceId: String, newName: String): DeviceMutationResultUi
 
-    /** 切换设备收藏置顶状态。 */
-    fun setDeviceFavorite(deviceId: String, favorite: Boolean)
+    /** 切换设备收藏置顶状态；失败保留旧状态并返回可读错误。 */
+    suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi
 
-    /** 配置设备的 Wake-on-LAN MAC 地址与广播地址。 */
-    fun configureDeviceWol(
+    /** 配置设备的 Wake-on-LAN MAC 地址与广播地址；失败保留旧值并返回可读错误。 */
+    suspend fun configureDeviceWol(
         deviceId: String,
         macAddress: String,
         broadcastAddr: String = "255.255.255.255",
         port: Int = 9,
-    )
+    ): DeviceMutationResultUi
 
     /** 发送局域网 WoL 魔术包唤醒离线主机。 */
-    fun wakeDevice(deviceId: String)
+    suspend fun wakeDevice(deviceId: String): DeviceMutationResultUi
 
-    /** 删除指定已保存设备。 */
-    fun deleteDevice(deviceId: String)
+    /** 删除指定已保存设备；失败保留设备并返回可读错误。 */
+    suspend fun deleteDevice(deviceId: String): DeviceMutationResultUi
 
     /** 向已在线设备发起远程电源操作（重启/关机/锁屏，非同账号设备可传入验证码或无人值守密码）。 */
     fun triggerRemotePower(device: DeviceCardUi, command: RemotePowerCommand, pinOrPassword: String = "")

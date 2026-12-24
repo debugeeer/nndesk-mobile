@@ -19,6 +19,14 @@ class FakeConsoleBridge(
 
     private var activeSession: FakeRemoteSessionController? = null
     var clipboardCandidate: String? = null
+    /** 测试注入：模拟服务端拒绝写操作，验证失败时不乐观更新且保留旧状态。 */
+    internal var forcedMutationError: String? = null
+
+    private fun forcedFailureOrNull(): DeviceMutationResultUi.Failure? {
+        val message = forcedMutationError ?: return null
+        _state.update { it.copy(bannerMessage = message, bannerIsError = true) }
+        return DeviceMutationResultUi.Failure(message)
+    }
 
     override fun refreshDevices() {
         _state.update { it.copy(refreshingDevices = false) }
@@ -31,9 +39,14 @@ class FakeConsoleBridge(
         }
     }
 
-    override fun renameDevice(deviceId: String, newName: String) {
+    override suspend fun renameDevice(deviceId: String, newName: String): DeviceMutationResultUi {
+        forcedFailureOrNull()?.let { return it }
         val trimmed = newName.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty()) {
+            val message = "设备名称不能为空"
+            _state.update { it.copy(bannerMessage = message, bannerIsError = true) }
+            return DeviceMutationResultUi.Failure(message)
+        }
         _state.update { cur ->
             cur.copy(
                 devices = cur.devices.map {
@@ -43,23 +56,27 @@ class FakeConsoleBridge(
                 bannerIsError = false,
             )
         }
+        return DeviceMutationResultUi.Success
     }
 
-    override fun setDeviceFavorite(deviceId: String, favorite: Boolean) {
+    override suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi {
+        forcedFailureOrNull()?.let { return it }
         _state.update { cur ->
             val updated = cur.devices.map {
                 if (it.deviceId == deviceId) it.copy(favorite = favorite) else it
             }
             cur.copy(devices = sortConsoleDevices(updated))
         }
+        return DeviceMutationResultUi.Success
     }
 
-    override fun configureDeviceWol(
+    override suspend fun configureDeviceWol(
         deviceId: String,
         macAddress: String,
         broadcastAddr: String,
         port: Int,
-    ) {
+    ): DeviceMutationResultUi {
+        forcedFailureOrNull()?.let { return it }
         val cleanMac = macAddress.trim().uppercase()
         _state.update { cur ->
             cur.copy(
@@ -78,27 +95,39 @@ class FakeConsoleBridge(
                 bannerIsError = false,
             )
         }
+        return DeviceMutationResultUi.Success
     }
 
-    override fun wakeDevice(deviceId: String) {
+    override suspend fun wakeDevice(deviceId: String): DeviceMutationResultUi {
+        forcedFailureOrNull()?.let { return it }
+        var result: DeviceMutationResultUi = DeviceMutationResultUi.Success
         _state.update { cur ->
             val dev = cur.devices.find { it.deviceId == deviceId }
             if (dev == null || !dev.canWakeOnLan) {
-                cur.copy(bannerMessage = "请先为该电脑配置网卡 MAC 地址", bannerIsError = true)
+                val message = "请先为该电脑配置网卡 MAC 地址"
+                result = DeviceMutationResultUi.Failure(message)
+                cur.copy(bannerMessage = message, bannerIsError = true)
             } else {
                 cur.copy(bannerMessage = "已向 ${dev.name} 发送唤醒指令，等待电脑上线…", bannerIsError = false)
             }
         }
+        return result
     }
 
-    override fun deleteDevice(deviceId: String) {
+    override suspend fun deleteDevice(deviceId: String): DeviceMutationResultUi {
+        forcedFailureOrNull()?.let { return it }
+        var result: DeviceMutationResultUi = DeviceMutationResultUi.Success
         _state.update { cur ->
-            val target = cur.devices.find { it.deviceId == deviceId } ?: return@update cur
+            val target = cur.devices.find { it.deviceId == deviceId }
+            if (target == null) {
+                val message = "设备不存在或已被移除"
+                result = DeviceMutationResultUi.Failure(message)
+                return@update cur.copy(bannerMessage = message, bannerIsError = true)
+            }
             if (target.activeSessionOpen) {
-                return@update cur.copy(
-                    bannerMessage = "当前正在远控该电脑，请先断开连接后再删除",
-                    bannerIsError = true,
-                )
+                val message = "当前正在远控该电脑，请先断开连接后再删除"
+                result = DeviceMutationResultUi.Failure(message)
+                return@update cur.copy(bannerMessage = message, bannerIsError = true)
             }
             val rest = cur.devices.filterNot { it.deviceId == deviceId }
             cur.copy(
@@ -112,6 +141,7 @@ class FakeConsoleBridge(
                 bannerIsError = false,
             )
         }
+        return result
     }
 
     override fun triggerRemotePower(device: DeviceCardUi, command: RemotePowerCommand, pinOrPassword: String) {
@@ -205,6 +235,11 @@ class FakeConsoleBridge(
                     lastSyncEpochSecs = System.currentTimeMillis() / 1000L,
                     errorMessage = null,
                 ),
+                moreDevices = if (cur.moreDevices.any { !it.isLocal }) {
+                    cur.moreDevices
+                } else {
+                    defaultPreviewMoreDevices()
+                },
                 preferences = cur.preferences.copy(serverUrl = serverUrl.trim()),
                 bannerMessage = "登录成功，已同步名下受控电脑",
                 bannerIsError = false,
@@ -239,6 +274,8 @@ class FakeConsoleBridge(
         _state.update { cur ->
             cur.copy(
                 account = AccountStateUi(serverUrl = cur.account.serverUrl),
+                // 退出后立即移除账号主控端，仅保留本机手机只读条目。
+                moreDevices = cur.moreDevices.filter { it.isLocal },
                 bannerMessage = "已退出登录并从服务端解绑本手机免密凭证",
                 bannerIsError = false,
             )
@@ -426,6 +463,43 @@ class FakeConsoleBridge(
                     .thenBy { it.name.lowercase() },
             )
 
+        /** 预览与单测用的「更多」只读列表：本机手机居首，附带示例账号主控端。 */
+        fun defaultPreviewMoreDevices(): List<DeviceInfoItemUi> = listOf(
+            DeviceInfoItemUi(
+                endpointId = "a9f8e7d6c5b4a39281706f5e4d3c2b1a",
+                name = "Pixel 9 Pro",
+                kind = DeviceInfoKindUi.LOCAL_CONTROLLER,
+                platform = "android",
+                online = true,
+                lastSeenEpochSecs = 1_733_500_000L,
+                relayUrl = "https://relay.nndesk.app",
+                directAddrs = listOf("192.168.31.42:11204"),
+                isLocal = true,
+            ),
+            DeviceInfoItemUi(
+                endpointId = "75181fff98ab45ef0ac4",
+                name = "家里主力台式机",
+                kind = DeviceInfoKindUi.DESKTOP_CONTROLLER,
+                platform = "windows",
+                online = true,
+                lastSeenEpochSecs = 1_733_499_000L,
+                relayUrl = null,
+                directAddrs = listOf("192.168.31.18:11204"),
+                isLocal = false,
+            ),
+            DeviceInfoItemUi(
+                endpointId = "e0e1e2e3e4e5e6e7e8e9",
+                name = "iPhone 16 Pro",
+                kind = DeviceInfoKindUi.MOBILE_CONTROLLER,
+                platform = "ios",
+                online = false,
+                lastSeenEpochSecs = 1_733_400_000L,
+                relayUrl = "https://relay.nndesk.app",
+                directAddrs = emptyList(),
+                isLocal = false,
+            ),
+        )
+
         fun defaultPreviewState(): ConsoleUiState {
             val devices = sortConsoleDevices(
                 listOf(
@@ -466,6 +540,7 @@ class FakeConsoleBridge(
                 localEndpointId = "a9f8e7d6c5b4a39281706f5e4d3c2b1a",
                 devices = devices,
                 lanPeers = devices.filter { it.lanAddress != null },
+                moreDevices = defaultPreviewMoreDevices(),
                 recentPeers = listOf(
                     RecentPeerUi(
                         endpointId = "75181fff98ab45ef0ac4",

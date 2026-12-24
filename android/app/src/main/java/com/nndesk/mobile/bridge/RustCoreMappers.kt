@@ -5,6 +5,8 @@ import com.nndesk.mobile.core.MobileAccountSnapshot
 import com.nndesk.mobile.core.MobileAuthKind
 import com.nndesk.mobile.core.MobileColorKind
 import com.nndesk.mobile.core.MobileCursorSnapshot
+import com.nndesk.mobile.core.MobileDeviceInfoItem
+import com.nndesk.mobile.core.MobileDeviceInfoKind
 import com.nndesk.mobile.core.MobileDeviceItem
 import com.nndesk.mobile.core.MobileDeviceOs
 import com.nndesk.mobile.core.MobileDeviceStatus
@@ -126,6 +128,29 @@ internal object RustCoreMappers {
             wolPort = wolPort ?: 9,
             lastSeenEpochSecs = lastSeenUnixSecs,
             activeSessionOpen = activeEndpointId != null && activeEndpointId.equals(endpointId, ignoreCase = true),
+        )
+
+    /**
+     * 将内核「更多」页只读条目映射为 UI 模型，保持无 `deviceId` 与无连接/修改能力的安全边界。
+     */
+    fun MobileDeviceInfoItem.toUiInfo(): DeviceInfoItemUi =
+        DeviceInfoItemUi(
+            endpointId = endpointId,
+            name = name,
+            kind = when (kind) {
+                MobileDeviceInfoKind.LOCAL_HOST -> DeviceInfoKindUi.LOCAL_HOST
+                MobileDeviceInfoKind.LOCAL_CONTROLLER -> DeviceInfoKindUi.LOCAL_CONTROLLER
+                MobileDeviceInfoKind.MOBILE_CONTROLLER -> DeviceInfoKindUi.MOBILE_CONTROLLER
+                MobileDeviceInfoKind.DESKTOP_CONTROLLER -> DeviceInfoKindUi.DESKTOP_CONTROLLER
+                MobileDeviceInfoKind.BROWSER_CONTROLLER -> DeviceInfoKindUi.BROWSER_CONTROLLER
+                MobileDeviceInfoKind.UNKNOWN_CONTROLLER -> DeviceInfoKindUi.UNKNOWN_CONTROLLER
+            },
+            platform = platform,
+            online = online,
+            lastSeenEpochSecs = lastSeenUnixSecs,
+            relayUrl = relayUrl?.trim()?.ifEmpty { null },
+            directAddrs = directAddrs.map(String::trim).filter(String::isNotEmpty),
+            isLocal = isLocal,
         )
 
     fun MobileRecentPeer.toUiRecent(): RecentPeerUi =

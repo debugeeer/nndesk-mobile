@@ -62,6 +62,8 @@ internal fun OfflineActionHintRow(hint: String, onDismiss: () -> Unit) {
 @Composable
 internal fun WolConfigurationDialog(
     device: DeviceCardUi,
+    submitting: Boolean = false,
+    errorMessage: String? = null,
     onSave: (mac: String, broadcast: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -103,11 +105,25 @@ internal fun WolConfigurationDialog(
                     textStyle = NnDeskTheme.typography.monoSm.copy(color = colors.foreground),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = NnDeskTheme.typography.xs,
+                        color = colors.danger,
+                    )
+                }
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(mac, broadcast) }) {
-                Text("保存", style = NnDeskTheme.typography.bodyMedium, color = colors.accent)
+            TextButton(
+                enabled = !submitting,
+                onClick = { onSave(mac, broadcast) },
+            ) {
+                Text(
+                    text = if (submitting) "保存中…" else "保存",
+                    style = NnDeskTheme.typography.bodyMedium,
+                    color = if (submitting) colors.subtle else colors.accent,
+                )
             }
         },
         dismissButton = {

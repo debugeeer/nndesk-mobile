@@ -28,6 +28,8 @@ fun ConfirmActionDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
     isDanger: Boolean = true,
+    confirmEnabled: Boolean = true,
+    errorMessage: String? = null,
 ) {
     val colors = NnDeskTheme.colors
     AlertDialog(
@@ -40,14 +42,29 @@ fun ConfirmActionDialog(
             Text(text = title, style = NnDeskTheme.typography.heading)
         },
         text = {
-            Text(text = message, style = NnDeskTheme.typography.body)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(text = message, style = NnDeskTheme.typography.body)
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = NnDeskTheme.typography.xs,
+                        color = colors.danger,
+                    )
+                }
+            }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) {
+            TextButton(enabled = confirmEnabled, onClick = onConfirm) {
                 Text(
                     text = confirmLabel,
                     style = NnDeskTheme.typography.bodyMedium,
-                    color = if (isDanger) colors.danger else colors.accent,
+                    color = if (!confirmEnabled) {
+                        colors.subtle
+                    } else if (isDanger) {
+                        colors.danger
+                    } else {
+                        colors.accent
+                    },
                 )
             }
         },
@@ -73,6 +90,8 @@ fun SingleInputDialog(
     placeholder: String,
     confirmLabel: String = "保存",
     supportingHint: String? = null,
+    confirmEnabled: Boolean = true,
+    errorMessage: String? = null,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -113,17 +132,24 @@ fun SingleInputDialog(
                     textStyle = NnDeskTheme.typography.body.copy(color = colors.foreground),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = NnDeskTheme.typography.xs,
+                        color = colors.danger,
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = draft.trim().isNotEmpty(),
+                enabled = confirmEnabled && draft.trim().isNotEmpty(),
                 onClick = { onConfirm(draft.trim()) },
             ) {
                 Text(
                     text = confirmLabel,
                     style = NnDeskTheme.typography.bodyMedium,
-                    color = if (draft.trim().isNotEmpty()) colors.accent else colors.subtle,
+                    color = if (confirmEnabled && draft.trim().isNotEmpty()) colors.accent else colors.subtle,
                 )
             }
         },

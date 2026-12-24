@@ -21,6 +21,8 @@ internal class RustAccountCoordinator(
     private val state: MutableStateFlow<ConsoleUiState>,
     private val reloadSnapshot: (autoSelectFirstOnline: Boolean) -> Unit,
     private val emitBanner: (message: String, isError: Boolean) -> Unit,
+    /** 登录切换或退出后立即重读「更多」只读列表，避免旧账号主控端残留。 */
+    private val refreshMoreDevices: () -> Unit = {},
 ) {
 
     /** 探测、登录、注册共用同一代次；任一新操作都使之前的异步结果失效。 */
@@ -194,6 +196,7 @@ internal class RustAccountCoordinator(
             }
             if (applied) {
                 result.onSuccess {
+                    refreshMoreDevices()
                     reloadSnapshot(true)
                     emitBanner("登录成功，已同步 ${it.syncedHostCount} 台受控电脑", false)
                 }
@@ -328,6 +331,7 @@ internal class RustAccountCoordinator(
             }
             if (applied) {
                 result.onSuccess {
+                    refreshMoreDevices()
                     reloadSnapshot(true)
                     emitBanner("注册并登录成功", false)
                 }
@@ -356,6 +360,7 @@ internal class RustAccountCoordinator(
         scope.launch {
             runCatching { runtime.logoutAccount() }
                 .onSuccess {
+                    refreshMoreDevices()
                     reloadSnapshot(true)
                     emitBanner("已退出登录并从服务端解绑本机免密信任", false)
                 }

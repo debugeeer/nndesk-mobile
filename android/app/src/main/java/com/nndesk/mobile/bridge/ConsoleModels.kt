@@ -45,10 +45,14 @@ data class DeviceCardUi(
         get() = lanAddresses.firstOrNull { it.isNotBlank() }
 
     /**
-     * 判断当前设备是否具备同账号免密直连信任资格（兼容显式标记与账号同步来源）。
+     * 判断当前设备是否具备同账号免密直连信任资格。
+     *
+     * 安全约束：只信任内核明确下发的 `sameAccountTrusted` 白名单标记；
+     * `discoverySource == ACCOUNT_SYNC` 仅表示来源，旧版自建服同步列表可能没有免密白名单，
+     * 绝不能仅凭来源放开无密码直连或跳过凭据校验。
      */
     val isSameAccountTrusted: Boolean
-        get() = sameAccountTrusted || discoverySource == DiscoverySourceUi.ACCOUNT_SYNC
+        get() = sameAccountTrusted
 
     /**
      * 生成紧凑节点公钥短标签，避免长字符串挤压移动端布局。
@@ -68,6 +72,64 @@ data class DeviceCardUi(
     /** 设备快照可能晚于断开通知，操作门禁只采用本机当前的会话端点。 */
     fun ownsSession(activeEndpoint: String?): Boolean =
         !activeEndpoint.isNullOrBlank() && activeEndpoint.equals(endpointId, ignoreCase = true)
+}
+
+/**
+ * 「更多」页只读设备类别，与 Rust `MobileDeviceInfoKind` 一一对应。
+ */
+enum class DeviceInfoKindUi {
+    LOCAL_HOST,
+    LOCAL_CONTROLLER,
+    MOBILE_CONTROLLER,
+    DESKTOP_CONTROLLER,
+    BROWSER_CONTROLLER,
+    UNKNOWN_CONTROLLER,
+}
+
+/**
+ * 「更多」页只读设备信息条目。
+ *
+ * 安全约束：刻意不携带 `deviceId`、连接目标或任何变更能力，仅用于展示设备状态与只读元数据。
+ */
+@Immutable
+data class DeviceInfoItemUi(
+    val endpointId: String,
+    val name: String,
+    val kind: DeviceInfoKindUi,
+    val platform: String,
+    val online: Boolean?,
+    val lastSeenEpochSecs: Long?,
+    val relayUrl: String?,
+    val directAddrs: List<String>,
+    val isLocal: Boolean,
+) {
+    /** 展示设备角色标签；本机固定标识为「本机 · 手机」，其余按主控端类型区分。 */
+    fun kindLabel(): String = when {
+        isLocal -> "本机 · 手机"
+        kind == DeviceInfoKindUi.LOCAL_HOST -> "本机 · 手机"
+        kind == DeviceInfoKindUi.MOBILE_CONTROLLER -> "手机主控端"
+        kind == DeviceInfoKindUi.BROWSER_CONTROLLER -> "浏览器主控端"
+        kind == DeviceInfoKindUi.DESKTOP_CONTROLLER -> "桌面主控端"
+        else -> "主控端"
+    }
+
+    /** 将内核平台标识归一化为面向用户的操作系统名称。 */
+    fun platformLabel(): String = when (platform.trim().lowercase()) {
+        "android" -> "Android"
+        "ios", "iphone", "ipad" -> "iOS"
+        "windows", "win", "win32", "windows_nt" -> "Windows"
+        "macos", "mac", "macosx", "darwin", "osx" -> "macOS"
+        "linux" -> "Linux"
+        else -> "未知"
+    }
+}
+
+/**
+ * 设备写操作结果：服务端优先失败时必须保留旧状态并把可读错误返回给弹窗。
+ */
+sealed interface DeviceMutationResultUi {
+    data object Success : DeviceMutationResultUi
+    data class Failure(val message: String) : DeviceMutationResultUi
 }
 
 /**
@@ -177,6 +239,8 @@ data class ConsoleUiState(
     val localEndpointId: String = "",
     val devices: List<DeviceCardUi> = emptyList(),
     val lanPeers: List<DeviceCardUi> = emptyList(),
+    /** 「更多」页只读设备信息（本机固定居首，含账号主控端）；不参与远控建连或设备管理。 */
+    val moreDevices: List<DeviceInfoItemUi> = emptyList(),
     val recentPeers: List<RecentPeerUi> = emptyList(),
     val expandedDeviceId: String? = null,
     val activeSessionPeerName: String? = null,
@@ -289,7 +353,8 @@ fun formatDeviceAddressLabel(rawAddress: String): String {
  * 设计原因：非同账号且无缓存凭据、无活跃可复用会话的设备，严禁盲发空密码走 `TRUSTED_PEER` 免密握手导致必败；
  * 集中为纯函数后，设备详情 UI 与 JVM 单测共用同一判定口径。
  * 约束：
- * - 同账号受信任设备（`sameAccountTrusted == true` 或 `discoverySource == ACCOUNT_SYNC`）保持直启；
+ * - 同账号受信任设备（严格依据 `sameAccountTrusted == true`）保持直启；
+ * - 仅 `discoverySource == ACCOUNT_SYNC` 但未获得免密白名单标记的旧服设备不得直启；
  * - 已有指向该设备的活跃会话（`hasActiveSession == true`）保持直启；
  * - 已有非空白缓存凭据（`!cachedCredential.isNullOrBlank()`）保持直启；
  * - 其余情况返回 `true`，弹出凭据输入抽屉。

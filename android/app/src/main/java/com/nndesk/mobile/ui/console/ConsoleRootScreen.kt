@@ -69,6 +69,7 @@ import com.nndesk.mobile.bridge.resolveAssistAuthKind
 import com.nndesk.mobile.theme.NnDeskTheme
 import com.nndesk.mobile.ui.components.NnDeskBrandMark
 import com.nndesk.mobile.ui.components.StableTopBanner
+import kotlinx.coroutines.delay
 
 /**
  * 底部三栏主控台枚举。
@@ -131,6 +132,29 @@ fun ConsoleRootScreen(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
+    var lifecycleResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> lifecycleResumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_DESTROY -> lifecycleResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    // 前台驻留期间每 30s 静默同步账号心跳与设备状态；恢复前台立即补刷一次。
+    LaunchedEffect(lifecycleResumed, state.account.loggedIn) {
+        if (!lifecycleResumed || !state.account.loggedIn) return@LaunchedEffect
+        bridge.refreshAccountHeartbeatAndDevices()
+        while (true) {
+            delay(30_000L)
+            bridge.refreshAccountHeartbeatAndDevices()
+        }
+    }
     DisposableEffect(lifecycleOwner, currentTab, showingDetail) {
         val updateVisibility = { resumed: Boolean ->
             val needLanScan = resumed && !showingDetail &&
@@ -172,7 +196,7 @@ fun ConsoleRootScreen(
                     activeSessionPeerName = state.activeSessionPeerName,
                     activeSessionEndpointId = state.activeSessionEndpointId,
                     cachedCredential = cachedDeviceCredentials[credentialKey],
-                    legacyServerMode = state.account.isLegacyServerMode && activeDetail.discoverySource == DiscoverySourceUi.SAVED,
+                    legacyServerMode = state.account.isLegacyServerMode && !activeDetail.isSameAccountTrusted,
                     onCacheCredential = { cred ->
                         bridge.deviceCredentials.remember(activeDetail, cred)
                     },
@@ -243,6 +267,9 @@ fun ConsoleRootScreen(
                                     },
                                     onConnectLanPeer = { peer ->
                                         selectedDetailDeviceId = peer.deviceId
+                                    },
+                                    onCopyEndpointId = { endpointId ->
+                                        bridge.copyTextToClipboard("设备 EndpointId", endpointId)
                                     },
                                 )
 

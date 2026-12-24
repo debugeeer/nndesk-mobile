@@ -2,6 +2,7 @@
 package com.nndesk.mobile.bridge
 
 import com.nndesk.mobile.service.SafUriFileBridge
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -92,13 +93,15 @@ class ConsoleAndControllerContractTest {
             ),
         )
 
-        bridge.deleteDevice(target.deviceId)
-        assertTrue(bridge.state.value.devices.any { it.deviceId == target.deviceId })
-        assertTrue(bridge.state.value.bannerIsError)
+        runBlocking {
+            bridge.deleteDevice(target.deviceId)
+            assertTrue(bridge.state.value.devices.any { it.deviceId == target.deviceId })
+            assertTrue(bridge.state.value.bannerIsError)
 
-        bridge.disconnectAllSessions("test_done")
-        bridge.deleteDevice(target.deviceId)
-        assertFalse(bridge.state.value.devices.any { it.deviceId == target.deviceId })
+            bridge.disconnectAllSessions("test_done")
+            bridge.deleteDevice(target.deviceId)
+            assertFalse(bridge.state.value.devices.any { it.deviceId == target.deviceId })
+        }
     }
 
     /**

@@ -10,6 +10,7 @@ import com.nndesk.mobile.bridge.RustCoreMappers.toCoreSettings
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiAccount
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiApp
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiCard
+import com.nndesk.mobile.bridge.RustCoreMappers.toUiInfo
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiParsed
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiRecent
 import com.nndesk.mobile.bridge.RustSystemHelpers.executeOneShotPower
@@ -31,8 +32,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 生产环境 Rust `MobileCoreRuntime` 后端实现，由 `AndroidConsoleBridge` 自动装配。
@@ -51,6 +54,9 @@ class RustMobileCoreBackend(
 
     @Volatile
     private var activeSession: RustSessionControllerAdapter? = null
+
+    /** 前台心跳同步单次并发闸门，避免恢复回调与 30s 定时器叠加请求。 */
+    private val heartbeatSyncInFlight = AtomicBoolean(false)
 
     private val _state: MutableStateFlow<ConsoleUiState>
     override val state: StateFlow<ConsoleUiState>
@@ -81,7 +87,10 @@ class RustMobileCoreBackend(
             state = _state,
             reloadSnapshot = ::reloadSnapshotFromCore,
             emitBanner = ::emitBanner,
+            refreshMoreDevices = ::refreshMoreDevicesNow,
         )
+        // 本机手机条目不依赖账号或远端主机，初始化后立即入列。
+        refreshMoreDevicesNow()
         reloadSnapshotFromCore(autoSelectFirstOnline = true)
         if (runtime.accountSnapshot().signedIn) {
             refreshDevices()
@@ -119,70 +128,126 @@ class RustMobileCoreBackend(
             if (runtime.accountSnapshot().signedIn) {
                 runCatching { runtime.syncAccountDevices() }
             }
-            reloadSnapshotFromCore(autoSelectFirstOnline = false)
+            reloadSnapshotNow(autoSelectFirstOnline = false)
             _state.update { it.copy(refreshingDevices = false) }
         }
     }
 
-    override fun renameDevice(deviceId: String, newName: String) {
+    /**
+     * 前台心跳同步只拉取账号心跳与设备列表，任何后台网络抖动只记日志不打扰用户。
+     */
+    override fun refreshAccountHeartbeatAndDevices() {
+        if (!_state.value.account.loggedIn) return
+        if (!heartbeatSyncInFlight.compareAndSet(false, true)) return
         scope.launch {
+            try {
+                runCatching { runtime.refreshAccountHeartbeatAndDevices() }
+                    .onSuccess {
+                        reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
+                    }
+                    .onFailure { err ->
+                        Log.w("NnDeskCore", "silent account heartbeat sync failed: ${readableError(err)}")
+                    }
+            } finally {
+                heartbeatSyncInFlight.set(false)
+            }
+        }
+    }
+
+    override suspend fun renameDevice(deviceId: String, newName: String): DeviceMutationResultUi =
+        withContext(Dispatchers.IO) {
             runCatching { runtime.renameDevice(deviceId, newName) }
-                .onSuccess {
-                    reloadSnapshotFromCore(autoSelectFirstOnline = false)
-                    emitBanner("已重命名电脑", isError = false)
-                }
-                .onFailure { emitBanner(readableError(it), isError = true) }
+                .fold(
+                    onSuccess = {
+                        reloadSnapshotNow(autoSelectFirstOnline = false)
+                        emitBanner("已重命名电脑", isError = false)
+                        DeviceMutationResultUi.Success
+                    },
+                    onFailure = { err ->
+                        val message = readableError(err)
+                        emitBanner(message, isError = true)
+                        DeviceMutationResultUi.Failure(message)
+                    },
+                )
         }
-    }
 
-    override fun setDeviceFavorite(deviceId: String, favorite: Boolean) {
-        scope.launch {
+    override suspend fun setDeviceFavorite(deviceId: String, favorite: Boolean): DeviceMutationResultUi =
+        withContext(Dispatchers.IO) {
             runCatching { runtime.setDeviceFavorite(deviceId, favorite) }
-                .onSuccess { reloadSnapshotFromCore(autoSelectFirstOnline = false) }
-                .onFailure { emitBanner(readableError(it), isError = true) }
+                .fold(
+                    onSuccess = {
+                        reloadSnapshotNow(autoSelectFirstOnline = false)
+                        DeviceMutationResultUi.Success
+                    },
+                    onFailure = { err ->
+                        val message = readableError(err)
+                        emitBanner(message, isError = true)
+                        DeviceMutationResultUi.Failure(message)
+                    },
+                )
         }
-    }
 
-    override fun configureDeviceWol(
+    override suspend fun configureDeviceWol(
         deviceId: String,
         macAddress: String,
         broadcastAddr: String,
         port: Int,
-    ) {
-        scope.launch {
-            val macOpt = macAddress.trim().ifEmpty { null }
-            val bcastOpt = broadcastAddr.trim().ifEmpty { null }
-            runCatching { runtime.configureDeviceWol(deviceId, macOpt, bcastOpt, port) }
-                .onSuccess {
-                    reloadSnapshotFromCore(autoSelectFirstOnline = false)
+    ): DeviceMutationResultUi = withContext(Dispatchers.IO) {
+        val macOpt = macAddress.trim().ifEmpty { null }
+        val bcastOpt = broadcastAddr.trim().ifEmpty { null }
+        runCatching { runtime.configureDeviceWol(deviceId, macOpt, bcastOpt, port) }
+            .fold(
+                onSuccess = {
+                    reloadSnapshotNow(autoSelectFirstOnline = false)
                     emitBanner("已保存远程开机物理地址", isError = false)
-                }
-                .onFailure { emitBanner(readableError(it), isError = true) }
-        }
+                    DeviceMutationResultUi.Success
+                },
+                onFailure = { err ->
+                    val message = readableError(err)
+                    emitBanner(message, isError = true)
+                    DeviceMutationResultUi.Failure(message)
+                },
+            )
     }
 
-    override fun wakeDevice(deviceId: String) {
-        scope.launch {
+    override suspend fun wakeDevice(deviceId: String): DeviceMutationResultUi =
+        withContext(Dispatchers.IO) {
             runCatching { runtime.wakeDevice(deviceId) }
-                .onSuccess { emitBanner("已发送 WoL 唤醒指令，等待电脑上线…", isError = false) }
-                .onFailure { emitBanner(readableError(it), isError = true) }
+                .fold(
+                    onSuccess = {
+                        emitBanner("已发送 WoL 唤醒指令，等待电脑上线…", isError = false)
+                        DeviceMutationResultUi.Success
+                    },
+                    onFailure = { err ->
+                        val message = readableError(err)
+                        emitBanner(message, isError = true)
+                        DeviceMutationResultUi.Failure(message)
+                    },
+                )
         }
-    }
 
     /** 与详情页共用端点归属判定，避免删除正在连接的局域网设备。 */
-    override fun deleteDevice(deviceId: String) {
+    override suspend fun deleteDevice(deviceId: String): DeviceMutationResultUi {
         val current = knownDevices().find { it.deviceId == deviceId }
         if (current?.ownsSession(activeSession?.state?.value?.takeIf { it.hasLiveOwnership }?.endpointId) == true) {
-            emitBanner("正在远控该电脑，请先断开连接后再删除", isError = true)
-            return
+            val message = "正在远控该电脑，请先断开连接后再删除"
+            emitBanner(message, isError = true)
+            return DeviceMutationResultUi.Failure(message)
         }
-        scope.launch {
+        return withContext(Dispatchers.IO) {
             runCatching { runtime.deleteDevice(deviceId) }
-                .onSuccess {
-                    reloadSnapshotFromCore(autoSelectFirstOnline = true)
-                    emitBanner("已移除设备", isError = false)
-                }
-                .onFailure { emitBanner(readableError(it), isError = true) }
+                .fold(
+                    onSuccess = {
+                        reloadSnapshotNow(autoSelectFirstOnline = true)
+                        emitBanner("已移除设备", isError = false)
+                        DeviceMutationResultUi.Success
+                    },
+                    onFailure = { err ->
+                        val message = readableError(err)
+                        emitBanner(message, isError = true)
+                        DeviceMutationResultUi.Failure(message)
+                    },
+                )
         }
     }
 
@@ -428,46 +493,68 @@ class RustMobileCoreBackend(
 
     private fun knownDevices(): List<DeviceCardUi> = _state.value.devices + _state.value.lanPeers
 
+    /** 立即同步读取「更多」只读列表，不携带任何建连/修改能力。 */
+    private fun refreshMoreDevicesNow() {
+        runCatching { runtime.listMoreDevices().map { it.toUiInfo() } }
+            .onSuccess { items -> _state.update { it.copy(moreDevices = items) } }
+            .onFailure { err -> Log.w("NnDeskCore", "refreshMoreDevicesNow failed: ${readableError(err)}") }
+    }
+
     /** 列表读取可能跨过连接或断开事件，发布时再次读取本机连接归属。 */
     private fun reloadSnapshotFromCore(autoSelectFirstOnline: Boolean) {
-        scope.launch {
-            runCatching {
-                val activeEp = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }?.endpointId
-                val allCards = runtime.listDevices().map { it.toUiCard(activeEp) }
-                val savedOrAccount = allCards.filter { it.discoverySource != DiscoverySourceUi.LAN_MDNS }
-                val lanOnly = allCards.filter {
-                    it.discoverySource == DiscoverySourceUi.LAN_MDNS ||
-                        it.lanAddresses.any(::isPrivateOrLocalDirectAddress)
-                }
-                val recents = runtime.listRecentPeers().map { it.toUiRecent() }
-                val acct = runtime.accountSnapshot()
+        scope.launch { reloadSnapshotNow(autoSelectFirstOnline) }
+    }
 
-                _state.update { cur ->
-                    val liveSession = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }
-                    val nextExpanded = if (
-                        autoSelectFirstOnline ||
-                        cur.expandedDeviceId == null ||
-                        savedOrAccount.none { it.deviceId == cur.expandedDeviceId }
-                    ) {
-                        savedOrAccount.firstOrNull { it.reachability == DeviceReachability.ONLINE }?.deviceId
-                            ?: savedOrAccount.firstOrNull()?.deviceId
-                    } else {
-                        cur.expandedDeviceId
-                    }
-                    cur.copy(
-                        localEndpointId = runtime.localEndpointId(),
-                        devices = savedOrAccount,
-                        lanPeers = lanOnly,
-                        recentPeers = recents,
-                        expandedDeviceId = nextExpanded,
-                        activeSessionPeerName = liveSession?.peerName,
-                        activeSessionEndpointId = liveSession?.endpointId,
-                        refreshingDevices = false,
-                        account = acct.toUiAccount(cur.account),
-                    )
+    /**
+     * 统一重读设备、局域网、最近连接、「更多」与账号快照；
+     * `silentFailure` 用于前台后台心跳，失败仅记日志不覆盖顶部提示。
+     */
+    private suspend fun reloadSnapshotNow(
+        autoSelectFirstOnline: Boolean,
+        silentFailure: Boolean = false,
+    ) {
+        runCatching {
+            val activeEp = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }?.endpointId
+            val allCards = runtime.listDevices().map { it.toUiCard(activeEp) }
+            val savedOrAccount = allCards.filter { it.discoverySource != DiscoverySourceUi.LAN_MDNS }
+            val lanOnly = allCards.filter {
+                it.discoverySource == DiscoverySourceUi.LAN_MDNS ||
+                    it.lanAddresses.any(::isPrivateOrLocalDirectAddress)
+            }
+            val recents = runtime.listRecentPeers().map { it.toUiRecent() }
+            val moreDevices = runtime.listMoreDevices().map { it.toUiInfo() }
+            val acct = runtime.accountSnapshot()
+
+            _state.update { cur ->
+                val liveSession = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }
+                val nextExpanded = if (
+                    autoSelectFirstOnline ||
+                    cur.expandedDeviceId == null ||
+                    savedOrAccount.none { it.deviceId == cur.expandedDeviceId }
+                ) {
+                    savedOrAccount.firstOrNull { it.reachability == DeviceReachability.ONLINE }?.deviceId
+                        ?: savedOrAccount.firstOrNull()?.deviceId
+                } else {
+                    cur.expandedDeviceId
                 }
-            }.onFailure { err ->
-                Log.e("NnDeskCore", "reloadSnapshotFromCore failed", err)
+                cur.copy(
+                    localEndpointId = runtime.localEndpointId(),
+                    devices = savedOrAccount,
+                    lanPeers = lanOnly,
+                    recentPeers = recents,
+                    moreDevices = moreDevices,
+                    expandedDeviceId = nextExpanded,
+                    activeSessionPeerName = liveSession?.peerName,
+                    activeSessionEndpointId = liveSession?.endpointId,
+                    refreshingDevices = false,
+                    account = acct.toUiAccount(cur.account),
+                )
+            }
+        }.onFailure { err ->
+            if (silentFailure) {
+                Log.w("NnDeskCore", "silent reloadSnapshotNow failed: ${readableError(err)}")
+            } else {
+                Log.e("NnDeskCore", "reloadSnapshotNow failed", err)
                 _state.update {
                     it.copy(
                         refreshingDevices = false,
