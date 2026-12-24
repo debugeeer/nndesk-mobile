@@ -22,7 +22,7 @@ use crate::{
     error::MobileError,
     runtime::MobileCoreRuntime,
     session::MobileRemoteSession,
-    types::{MobileAccountSnapshot, MobileDeviceItem, MobileSettings},
+    types::{MobileAccountSnapshot, MobileDeviceItem, MobileDeviceSnapshotDto, MobileSettings},
 };
 
 impl MobileCoreRuntime {
@@ -125,23 +125,30 @@ impl MobileCoreRuntime {
             .collect())
     }
 
-    /// 仅当当前账号范围确实包含该端点时返回范围，避免把本地设备误写回账号。
-    async fn account_scope_for_endpoint(
+    /// 在 Tokio Reactor 上聚合设备列表与“更多”只读投影，供异步 UniFFI 入口一次性返回一致快照。
+    pub(crate) async fn load_device_snapshot_inner(
         &self,
-        endpoint: &EndpointIdentity,
-    ) -> Result<Option<AccountScope>, MobileError> {
-        let Some(scope) = self.account.active_account_scope() else {
-            return Ok(None);
-        };
-        if self
-            .device_repo
-            .is_device_in_account_scope(&scope, endpoint)
-            .await?
+    ) -> Result<MobileDeviceSnapshotDto, MobileError> {
+        let devices = self.collect_merged_devices().await?;
+        let more_devices = self.list_more_devices();
+        Ok(MobileDeviceSnapshotDto {
+            devices,
+            more_devices,
+        })
+    }
+
+    /// 解析写回/唤醒目标：已登录时优先按当前账号范围读取服务端权威设备快照，
+    /// 避免账号主机名称、收藏、在线态与 WoL 配置被共享设备簿中的旧本地行覆盖。
+    pub(crate) async fn resolve_device_for_mutation(
+        &self,
+        id: nndesk_domain::DeviceId,
+    ) -> Result<(Device, Option<AccountScope>), MobileError> {
+        if let Some(scope) = self.account.active_account_scope()
+            && let Some(device) = self.device_repo.get_account_device(&scope, id).await?
         {
-            Ok(Some(scope))
-        } else {
-            Ok(None)
+            return Ok((device, Some(scope)));
         }
+        Ok((self.load_device(id).await?, None))
     }
 
     async fn load_device(&self, id: nndesk_domain::DeviceId) -> Result<Device, MobileError> {
@@ -166,12 +173,8 @@ impl MobileCoreRuntime {
         new_name: String,
     ) -> Result<MobileDeviceItem, MobileError> {
         let id = parse_device_uuid(device_id)?;
-        let device = self.load_device(id).await?;
-        if self
-            .account_scope_for_endpoint(&device.endpoint_id)
-            .await?
-            .is_some()
-        {
+        let (device, scope) = self.resolve_device_for_mutation(id).await?;
+        if scope.is_some() {
             let updated = self
                 .account
                 .rename_synced_device(device.endpoint_id.as_str(), new_name)
@@ -188,12 +191,8 @@ impl MobileCoreRuntime {
         favorite: bool,
     ) -> Result<MobileDeviceItem, MobileError> {
         let id = parse_device_uuid(device_id)?;
-        let device = self.load_device(id).await?;
-        if self
-            .account_scope_for_endpoint(&device.endpoint_id)
-            .await?
-            .is_some()
-        {
+        let (device, scope) = self.resolve_device_for_mutation(id).await?;
+        if scope.is_some() {
             let updated = self
                 .account
                 .set_synced_device_favorite(device.endpoint_id.as_str(), favorite)
@@ -212,6 +211,13 @@ impl MobileCoreRuntime {
         port: Option<i32>,
     ) -> Result<MobileDeviceItem, MobileError> {
         let id = parse_device_uuid(device_id)?;
+        if let Some(p) = port
+            && !(1..=65535).contains(&p)
+        {
+            return Err(MobileError::invalid_arg(format!(
+                "WoL 端口必须在 1 到 65535 之间，当前为 {p}"
+            )));
+        }
         let wol = match mac_address
             .as_deref()
             .map(str::trim)
@@ -223,7 +229,7 @@ impl MobileCoreRuntime {
                 if let Some(b) = broadcast_addr.filter(|s| !s.trim().is_empty()) {
                     cfg.broadcast_addr = b.trim().to_owned();
                 }
-                if let Some(p) = port.filter(|&p| (1..=65535).contains(&p)) {
+                if let Some(p) = port {
                     cfg.port = p as u16;
                 }
                 cfg.validate()?;
@@ -231,12 +237,8 @@ impl MobileCoreRuntime {
             }
             None => None,
         };
-        let device = self.load_device(id).await?;
-        if self
-            .account_scope_for_endpoint(&device.endpoint_id)
-            .await?
-            .is_some()
-        {
+        let (device, scope) = self.resolve_device_for_mutation(id).await?;
+        if scope.is_some() {
             let updated = self
                 .account
                 .configure_synced_device_wol(device.endpoint_id.as_str(), wol)
@@ -249,7 +251,15 @@ impl MobileCoreRuntime {
 
     pub(crate) async fn wake_device_inner(&self, device_id: &str) -> Result<(), MobileError> {
         let id = parse_device_uuid(device_id)?;
-        self.directory.wake_device(id).await?;
+        let (device, scope) = self.resolve_device_for_mutation(id).await?;
+        if scope.is_some() {
+            let wol = device.wol.as_ref().ok_or_else(|| {
+                MobileError::invalid_arg("该设备尚未配置 Wake-on-LAN MAC 地址".to_owned())
+            })?;
+            self.directory.wake_wol(wol).await?;
+        } else {
+            self.directory.wake_device(id).await?;
+        }
         self.diagnostics
             .record("wol", format!("已发送局域网唤醒魔术包 device_id={id}"));
         Ok(())
@@ -257,12 +267,8 @@ impl MobileCoreRuntime {
 
     pub(crate) async fn delete_device_inner(&self, device_id: &str) -> Result<bool, MobileError> {
         let id = parse_device_uuid(device_id)?;
-        let device = self.load_device(id).await?;
-        if self
-            .account_scope_for_endpoint(&device.endpoint_id)
-            .await?
-            .is_some()
-        {
+        let (device, scope) = self.resolve_device_for_mutation(id).await?;
+        if scope.is_some() {
             return self
                 .account
                 .delete_synced_device(device.endpoint_id.as_str())
@@ -278,14 +284,16 @@ impl MobileCoreRuntime {
         username: &str,
         password: &str,
     ) -> Result<MobileAccountSnapshot, MobileError> {
+        // 在慢速登录 HTTP 发出前捕获代次；期间发生登出或另一登录会让旧结果在提交前被丢弃。
+        let expected_generation = self.account.current_generation();
         let dev_name = self.current_device_name();
         let staged = self
             .account
-            .authenticate_login(server_url, username, password)
+            .authenticate_login(server_url, username, password, expected_generation)
             .await?;
         let local_addr = self.transport_hub.local_peer_address();
         self.account
-            .sync_staged_devices_internal(staged, &dev_name, &local_addr)
+            .sync_staged_devices_internal(staged, &dev_name, &local_addr, expected_generation)
             .await?;
         // 只有完整提交成功后才允许新中继影响当前传输；失败路径保留原会话 A 的中继。
         self.reapply_custom_relay_if_needed().await;
@@ -300,14 +308,21 @@ impl MobileCoreRuntime {
         password: &str,
         invite_code: Option<&str>,
     ) -> Result<MobileAccountSnapshot, MobileError> {
+        let expected_generation = self.account.current_generation();
         let dev_name = self.current_device_name();
         let staged = self
             .account
-            .authenticate_register(server_url, username, password, invite_code)
+            .authenticate_register(
+                server_url,
+                username,
+                password,
+                invite_code,
+                expected_generation,
+            )
             .await?;
         let local_addr = self.transport_hub.local_peer_address();
         self.account
-            .sync_staged_devices_internal(staged, &dev_name, &local_addr)
+            .sync_staged_devices_internal(staged, &dev_name, &local_addr, expected_generation)
             .await?;
         self.reapply_custom_relay_if_needed().await;
         Ok(self.account.snapshot())

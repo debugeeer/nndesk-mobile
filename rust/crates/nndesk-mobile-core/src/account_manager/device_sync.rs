@@ -16,7 +16,7 @@ use nndesk_domain::{AccountHostSnapshot, AccountScope, EndpointIdentity};
 
 use super::{
     MOBILE_ACCOUNT_VAULT_KEY, MobileAccountManager, StoredMobileAccount,
-    discovered_matches_session, same_server_url,
+    discovered_matches_session, local_device::authoritative_pulled_device_name, same_server_url,
 };
 use crate::{
     error::MobileError,
@@ -62,9 +62,9 @@ impl MobileAccountManager {
         stored: StoredMobileAccount,
         device_name: &str,
         local_addr: &PeerAddress,
+        expected_generation: u64,
     ) -> Result<(), MobileError> {
-        let generation = self.current_generation();
-        self.sync_devices_with_account(stored, device_name, local_addr, generation, true)
+        self.sync_devices_with_account(stored, device_name, local_addr, expected_generation, true)
             .await
     }
 
@@ -77,13 +77,25 @@ impl MobileAccountManager {
         is_login_commit: bool,
     ) -> Result<(), MobileError> {
         let _sync_guard = self.sync_lock.lock().await;
+        if self.current_generation() != expected_generation {
+            return Err(MobileError::Cancelled {
+                reason: "账号会话已切换或退出，已丢弃过期同步请求".to_owned(),
+            });
+        }
         let client = self.client_for_stored_account(&stored);
         if stored
             .user_id
             .as_deref()
             .is_none_or(|id| id.trim().is_empty())
         {
-            let me = client.me(&stored.server_url, &stored.token).await?;
+            let me = match client.me(&stored.server_url, &stored.token).await {
+                Ok(me) => me,
+                Err(err) => {
+                    return Err(self
+                        .handle_sync_error(err, expected_generation, is_login_commit)
+                        .await);
+                }
+            };
             stored.user_id = Some(me.id);
         }
         let user_id = stored
@@ -93,7 +105,7 @@ impl MobileAccountManager {
             .ok_or_else(|| MobileError::AuthFailed {
                 reason: "服务器未返回账号用户标识".to_owned(),
             })?;
-        let outcome = client
+        let outcome = match client
             .register_controller_device(
                 &stored.server_url,
                 &stored.token,
@@ -111,14 +123,40 @@ impl MobileAccountManager {
                     client_kind: Some("mobile".to_owned()),
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return Err(self
+                    .handle_sync_error(err, expected_generation, is_login_commit)
+                    .await);
+            }
+        };
+        let (legacy_mode, register_local_name) = match outcome {
+            // 注册接口天然对应本机主控端点，响应体 DTO 即本机权威快照；仅过滤空名/占位名。
+            ControllerRegisterOutcome::Registered(dto) => (
+                false,
+                dto.as_ref()
+                    .and_then(|dto| authoritative_pulled_device_name(&dto.name)),
+            ),
+            ControllerRegisterOutcome::LegacyServerFallback => (true, None),
+        };
 
-        let env = client
+        let env = match client
             .list_host_devices(&stored.server_url, &stored.token)
-            .await?;
+            .await
+        {
+            Ok(env) => env,
+            Err(err) => {
+                return Err(self
+                    .handle_sync_error(err, expected_generation, is_login_commit)
+                    .await);
+            }
+        };
 
         let mut hosts: Vec<AccountHostSnapshot> = Vec::new();
         let mut cloud_controllers = Vec::new();
+        let mut env_local_name = None;
         for dto in env.devices {
             let Ok(endpoint) = EndpointIdentity::parse(&dto.endpoint_id) else {
                 continue;
@@ -127,6 +165,9 @@ impl MobileAccountManager {
                 .as_str()
                 .eq_ignore_ascii_case(self.local_endpoint.as_str())
             {
+                if let Some(name) = authoritative_pulled_device_name(&dto.name) {
+                    env_local_name = Some(name);
+                }
                 continue;
             }
             if is_controller(&dto) {
@@ -135,8 +176,8 @@ impl MobileAccountManager {
                 hosts.push(host_snapshot(&dto, endpoint));
             }
         }
+        let pulled_local_name = env_local_name.or(register_local_name);
 
-        let legacy_mode = outcome == ControllerRegisterOutcome::LegacyServerFallback;
         if legacy_mode {
             self.diagnostics.record(
                 "account",
@@ -204,10 +245,26 @@ impl MobileAccountManager {
             guard.cloud_controllers = cloud_controllers;
             guard.cloud_host_endpoints = cloud_host_endpoints;
         }
+        if let Some(name) = pulled_local_name.as_deref() {
+            self.persist_pulled_local_device_name(name).await;
+        }
         if is_login_commit {
             self.session_generation.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    /// 同步请求出现 401 时仅在非登录提交路径立即失效当前会话，并把原始错误返回给 UI 提示。
+    async fn handle_sync_error(
+        &self,
+        err: MobileError,
+        expected_generation: u64,
+        is_login_commit: bool,
+    ) -> MobileError {
+        if !is_login_commit && matches!(err, MobileError::AuthFailed { .. }) {
+            self.expire_session_if_generation(expected_generation).await;
+        }
+        err
     }
 
     /// 只暂存鉴权凭据和健康元数据；不修改 guard.session、discovered_*，也不提前写 Vault。
@@ -215,7 +272,13 @@ impl MobileAccountManager {
         &self,
         clean_url: &str,
         auth: ServerAuthDto,
+        expected_generation: u64,
     ) -> Result<StoredMobileAccount, MobileError> {
+        if self.current_generation() != expected_generation {
+            return Err(MobileError::Cancelled {
+                reason: "账号会话已切换或退出，已丢弃过期登录响应".to_owned(),
+            });
+        }
         let client = self.client_for_current_certs();
         // 健康结果只进入本地 staged 元数据；失败时也不能借用另一台服务器的 discovered_*。
         let metadata = match client.health(clean_url).await {
@@ -227,6 +290,11 @@ impl MobileAccountManager {
             ),
             Err(_) => self.staged_health_fallback(clean_url),
         };
+        if self.current_generation() != expected_generation {
+            return Err(MobileError::Cancelled {
+                reason: "账号会话已切换或退出，已丢弃过期登录健康结果".to_owned(),
+            });
+        }
         let (relay_url, relay_quic_port, relay_stun_ports, relay_quic_cert_pem) = metadata;
         let user_id = auth.user.id;
         let username = auth.user.username;

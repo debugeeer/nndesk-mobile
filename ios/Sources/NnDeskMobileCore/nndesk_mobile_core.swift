@@ -762,6 +762,11 @@ public protocol MobileCoreRuntimeProtocol: AnyObject, Sendable {
     func listRemoteAppsV2(target: MobileToolTarget) async throws  -> [MobileRemoteAppItem]
     
     /**
+     * 异步返回完整设备快照：在 Tokio Reactor 上等待 SQLite 与 LAN 发现，避免宿主线程 `block_on` 卡顿。
+     */
+    func loadDeviceSnapshotAsync() async throws  -> MobileDeviceSnapshotDto
+    
+    /**
      * 读取当前生效的移动端偏好设置。
      */
     func loadSettings()  -> MobileSettings
@@ -830,6 +835,11 @@ public protocol MobileCoreRuntimeProtocol: AnyObject, Sendable {
      * 重命名本地设备簿中的指定设备。
      */
     func renameDevice(deviceId: String, newName: String) async throws  -> MobileDeviceItem
+    
+    /**
+     * 重命名本机移动设备：已登录时服务端优先 PATCH，成功后才更新本地设置；未登录时仅本地持久化。
+     */
+    func renameLocalDevice(newName: String) async throws  -> String
     
     /**
      * 保存或更新一条最近连接胶囊记录（支持切换星标）。
@@ -1231,6 +1241,25 @@ open func listRemoteAppsV2(target: MobileToolTarget)async throws  -> [MobileRemo
 }
     
     /**
+     * 异步返回完整设备快照：在 Tokio Reactor 上等待 SQLite 与 LAN 发现，避免宿主线程 `block_on` 卡顿。
+     */
+open func loadDeviceSnapshotAsync()async throws  -> MobileDeviceSnapshotDto  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_load_device_snapshot_async(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_nndesk_mobile_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nndesk_mobile_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nndesk_mobile_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeMobileDeviceSnapshotDto_lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
      * 读取当前生效的移动端偏好设置。
      */
 open func loadSettings() -> MobileSettings  {
@@ -1458,6 +1487,25 @@ open func renameDevice(deviceId: String, newName: String)async throws  -> Mobile
             completeFunc: ffi_nndesk_mobile_core_rust_future_complete_rust_buffer,
             freeFunc: ffi_nndesk_mobile_core_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeMobileDeviceItem_lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * 重命名本机移动设备：已登录时服务端优先 PATCH，成功后才更新本地设置；未登录时仅本地持久化。
+     */
+open func renameLocalDevice(newName: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_rename_local_device(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(newName)
+                )
+            },
+            pollFunc: ffi_nndesk_mobile_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nndesk_mobile_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nndesk_mobile_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeMobileError_lift
         )
 }
@@ -5877,6 +5925,64 @@ public func FfiConverterTypeMobileDeviceItem_lift(_ buf: RustBuffer) throws -> M
 #endif
 @Sendable public func FfiConverterTypeMobileDeviceItem_lower(_ value: MobileDeviceItem) -> RustBuffer {
     return FfiConverterTypeMobileDeviceItem.lower(value)
+}
+
+
+/**
+ * 异步设备目录单次往返快照：同时返回可交互设备列表与“更多”只读投影，
+ * 供 Android / iOS 在主线程外通过 `load_device_snapshot_async` 无阻塞加载。
+ */
+public struct MobileDeviceSnapshotDto: Equatable, Hashable {
+    public var devices: [MobileDeviceItem]
+    public var moreDevices: [MobileDeviceInfoItem]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(devices: [MobileDeviceItem], moreDevices: [MobileDeviceInfoItem]) {
+        self.devices = devices
+        self.moreDevices = moreDevices
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileDeviceSnapshotDto: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileDeviceSnapshotDto: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileDeviceSnapshotDto {
+        return
+            try MobileDeviceSnapshotDto(
+                devices: FfiConverterSequenceTypeMobileDeviceItem.read(from: &buf), 
+                moreDevices: FfiConverterSequenceTypeMobileDeviceInfoItem.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileDeviceSnapshotDto, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobileDeviceItem.write(value.devices, into: &buf)
+        FfiConverterSequenceTypeMobileDeviceInfoItem.write(value.moreDevices, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileDeviceSnapshotDto_lift(_ buf: RustBuffer) throws -> MobileDeviceSnapshotDto {
+    return try FfiConverterTypeMobileDeviceSnapshotDto.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileDeviceSnapshotDto_lower(_ value: MobileDeviceSnapshotDto) -> RustBuffer {
+    return FfiConverterTypeMobileDeviceSnapshotDto.lower(value)
 }
 
 
@@ -11187,6 +11293,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_remote_apps_v2() != 40313) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_load_device_snapshot_async() != 64291) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_load_settings() != 12758) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -11227,6 +11336,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_rename_device() != 15354) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_rename_local_device() != 1563) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_save_recent_peer() != 54292) {

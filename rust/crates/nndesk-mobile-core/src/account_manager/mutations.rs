@@ -81,6 +81,11 @@ impl MobileAccountManager {
         self.commit_patched_host(&ctx, &endpoint, &dto).await
     }
 
+    /// 兼容命名入口：删除账号主机并同步持久化 Vault 信任端点与计数。
+    pub async fn delete_host_device(&self, endpoint_id: &str) -> Result<bool, MobileError> {
+        self.delete_synced_device(endpoint_id).await
+    }
+
     /// 删除账号主机：服务端 DELETE 成功后才移除账号关联并清理信任与寻址提示。
     pub async fn delete_synced_device(&self, endpoint_id: &str) -> Result<bool, MobileError> {
         let endpoint = EndpointIdentity::parse(endpoint_id)?;
@@ -104,16 +109,54 @@ impl MobileAccountManager {
                 reason: "账号会话已切换或退出，已丢弃过期删除结果".to_owned(),
             });
         }
-        let removed = self
+        // 删除前先基于最新内存会话与仓储归属判定该主机是否在账号范围内，供持久化计数同步扣减。
+        let (mut updated_session, scope) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = guard.session.clone() else {
+                return Err(MobileError::Cancelled {
+                    reason: "账号会话已失效，已丢弃过期删除结果".to_owned(),
+                });
+            };
+            let scope = session
+                .user_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| AccountScope::new(session.server_url.clone(), id))
+                .unwrap_or_else(|| ctx.scope.clone());
+            (session, scope)
+        };
+        let existed_in_scope = self
             .device_repo
-            .remove_single_account_host(&ctx.scope, &endpoint)
+            .is_device_in_account_scope(&scope, &endpoint)
+            .await
+            .unwrap_or(false);
+        let matched_trusted = updated_session
+            .trusted_host_endpoints
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(endpoint.as_str()));
+        updated_session
+            .trusted_host_endpoints
+            .retain(|candidate| !candidate.eq_ignore_ascii_case(endpoint.as_str()));
+        if matched_trusted || existed_in_scope {
+            updated_session.synced_host_count = updated_session.synced_host_count.saturating_sub(1);
+        }
+        let removed = self
+            .persist_deleted_account_host(&scope, &endpoint, &updated_session)
             .await?;
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.trusted_host_endpoints.remove(endpoint.as_str());
-        guard.peer_hints.remove(endpoint.as_str());
-        guard
-            .cloud_host_endpoints
-            .retain(|candidate| candidate != &endpoint);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.session = Some(updated_session);
+            guard.synced_host_count = guard
+                .session
+                .as_ref()
+                .map(|session| session.synced_host_count)
+                .unwrap_or(0);
+            guard.trusted_host_endpoints.remove(endpoint.as_str());
+            guard.peer_hints.remove(endpoint.as_str());
+            guard
+                .cloud_host_endpoints
+                .retain(|candidate| candidate != &endpoint);
+        }
         Ok(removed)
     }
 

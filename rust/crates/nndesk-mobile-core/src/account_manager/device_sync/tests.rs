@@ -4,10 +4,13 @@
 
 use std::{
     future::Future,
+    io::{Read, Write},
+    net::TcpListener,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use chrono::Utc;
@@ -26,8 +29,10 @@ use nndesk_domain::{
 use super::mapping::host_snapshot as map_host_snapshot;
 use crate::{
     account_manager::{
-        AccountMemoryState, MOBILE_ACCOUNT_VAULT_KEY, MobileAccountManager, StoredMobileAccount,
+        AccountMemoryState, LocalDeviceNameStore, MOBILE_ACCOUNT_VAULT_KEY, MobileAccountManager,
+        StoredMobileAccount,
     },
+    error::MobileError,
     security_adapter::DiagnosticLogBuffer,
     server_client::{MobileServerClient, ServerDeviceDto, ServerHealthDto},
 };
@@ -37,6 +42,7 @@ struct FakeDeviceRepo {
     devices: Mutex<Vec<Device>>,
     fail_reconcile: AtomicBool,
     reconcile_calls: AtomicUsize,
+    clear_scope_calls: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -135,6 +141,7 @@ impl DeviceRepository for FakeDeviceRepo {
     }
 
     async fn clear_account_scope(&self, _scope: &AccountScope) -> Result<(), AppError> {
+        self.clear_scope_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -182,6 +189,23 @@ impl DeviceRepository for FakeDeviceRepo {
             .unwrap()
             .iter()
             .any(|device| device.endpoint_id == *endpoint_id))
+    }
+}
+
+#[derive(Default)]
+struct FakeLocalNameStore {
+    persisted: Mutex<Vec<String>>,
+    fail: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl LocalDeviceNameStore for FakeLocalNameStore {
+    async fn persist_local_device_name(&self, name: &str) -> Result<(), MobileError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(MobileError::storage("injected local name store failure"));
+        }
+        self.persisted.lock().unwrap().push(name.to_owned());
+        Ok(())
     }
 }
 
@@ -238,7 +262,16 @@ fn manager_with(repo: Arc<FakeDeviceRepo>, vault: Arc<FakeVault>) -> MobileAccou
         session_op_lock: tokio::sync::Mutex::new(()),
         session_generation: AtomicU64::new(0),
         state: Mutex::new(AccountMemoryState::default()),
+        local_name_store: None,
     }
+}
+
+fn manager_with_name_store(
+    repo: Arc<FakeDeviceRepo>,
+    vault: Arc<FakeVault>,
+    store: Arc<FakeLocalNameStore>,
+) -> MobileAccountManager {
+    manager_with(repo, vault).with_local_device_name_store(store)
 }
 
 fn account() -> StoredMobileAccount {
@@ -666,4 +699,427 @@ fn server_first_rename_success_updates_account_device_from_response() {
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].name, "Renamed");
     assert!(devices[0].favorite);
+}
+
+fn read_http_request(socket: &mut std::net::TcpStream) -> String {
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match socket.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(header_end) = text.find("\r\n\r\n") {
+                    let content_length = text[..header_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn spawn_http_server<F>(
+    expected_requests: usize,
+    handler: F,
+) -> (String, std::thread::JoinHandle<()>)
+where
+    F: Fn(&str) -> (u16, String) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = std::thread::spawn(move || {
+        for _ in 0..expected_requests {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let request = read_http_request(&mut socket);
+            let (status, body) = handler(&request);
+            let reason = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                401 => "Unauthorized",
+                403 => "Forbidden",
+                404 => "Not Found",
+                422 => "Unprocessable Entity",
+                500 => "Internal Server Error",
+                _ => "OK",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn local_peer_addr() -> PeerAddress {
+    PeerAddress {
+        endpoint_id: EndpointIdentity::parse("1".repeat(32)).expect("endpoint"),
+        direct_addrs: Vec::new(),
+        relay_url: None,
+    }
+}
+
+fn server_dto_json(endpoint_id: &str, name: &str) -> String {
+    format!(
+        r#"{{"endpoint_id":"{endpoint_id}","name":"{name}","os":"android","role":"controller","favorite":false,"wol_mac":null,"wol_broadcast":null,"wol_port":null,"relay_url":null,"direct_addrs":[],"last_seen_at":"2030-01-01T00:00:00Z","online":true}}"#
+    )
+}
+
+#[test]
+fn sync_pulls_authoritative_local_name_from_register_response_without_extra_writeback() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    let store = Arc::new(FakeLocalNameStore::default());
+    let manager = manager_with_name_store(repo, vault, store.clone());
+    let local_ep = manager.local_endpoint.as_str().to_owned();
+    let register_ep = local_ep.clone();
+    let (base, server) = spawn_http_server(2, move |req| {
+        if req.starts_with("POST /api/v1/devices/register") {
+            (200, server_dto_json(&register_ep, "Register Authoritative"))
+        } else {
+            assert!(req.starts_with("GET /api/v1/devices"));
+            (200, r#"{"devices":[]}"#.to_owned())
+        }
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    manager.state.lock().unwrap().session = Some(stored);
+
+    block_on(manager.sync_devices_internal("Local Phone", &local_peer_addr()))
+        .expect("sync should succeed");
+    server.join().expect("server thread");
+
+    assert_eq!(
+        store.persisted.lock().unwrap().as_slice(),
+        &["Register Authoritative".to_owned()]
+    );
+    assert!(
+        manager
+            .state
+            .lock()
+            .unwrap()
+            .trusted_host_endpoints
+            .is_empty()
+    );
+}
+
+#[test]
+fn sync_pulls_authoritative_local_name_from_host_list_when_register_body_is_empty() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    let store = Arc::new(FakeLocalNameStore::default());
+    let manager = manager_with_name_store(repo, vault, store.clone());
+    let local_ep = manager.local_endpoint.as_str().to_owned();
+    let list_ep = local_ep.clone();
+    let (base, server) = spawn_http_server(2, move |req| {
+        if req.starts_with("POST /api/v1/devices/register") {
+            (200, "{}".to_owned())
+        } else {
+            assert!(req.starts_with("GET /api/v1/devices"));
+            (
+                200,
+                format!(
+                    r#"{{"devices":[{}]}}"#,
+                    server_dto_json(&list_ep, "List Authoritative")
+                ),
+            )
+        }
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    manager.state.lock().unwrap().session = Some(stored);
+
+    block_on(manager.sync_devices_internal("Local Phone", &local_peer_addr()))
+        .expect("sync should succeed");
+    server.join().expect("server thread");
+
+    assert_eq!(
+        store.persisted.lock().unwrap().as_slice(),
+        &["List Authoritative".to_owned()]
+    );
+    assert!(
+        manager
+            .state
+            .lock()
+            .unwrap()
+            .trusted_host_endpoints
+            .is_empty()
+    );
+}
+
+#[test]
+fn rename_local_device_signed_in_uses_server_canonical_name_and_persists_only_after_success() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    let store = Arc::new(FakeLocalNameStore::default());
+    let manager = manager_with_name_store(repo, vault, store.clone());
+    let local_ep = manager.local_endpoint.as_str().to_owned();
+    let response_ep = local_ep.clone();
+    let (base, server) = spawn_http_server(1, move |req| {
+        assert!(req.starts_with(&format!("PATCH /api/v1/devices/{local_ep}")));
+        assert!(req.contains(r#""name":"Requested""#));
+        (200, server_dto_json(&response_ep, "Server Canonical"))
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    manager.state.lock().unwrap().session = Some(stored);
+
+    let canonical = block_on(manager.rename_local_device("  Requested  ".to_owned()))
+        .expect("rename should succeed");
+    server.join().expect("server thread");
+    assert_eq!(canonical, "Server Canonical");
+    assert_eq!(
+        store.persisted.lock().unwrap().as_slice(),
+        &["Server Canonical".to_owned()]
+    );
+}
+
+#[test]
+fn rename_local_device_server_failure_preserves_old_local_name() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    let store = Arc::new(FakeLocalNameStore::default());
+    let manager = manager_with_name_store(repo, vault, store.clone());
+    let (base, server) = spawn_http_server(1, |req| {
+        assert!(req.starts_with("PATCH /api/v1/devices/"));
+        (
+            500,
+            r#"{"error":{"code":"internal","message":"boom"}}"#.to_owned(),
+        )
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    manager.state.lock().unwrap().session = Some(stored);
+
+    let err = block_on(manager.rename_local_device("Requested".to_owned()))
+        .expect_err("server failure must surface");
+    server.join().expect("server thread");
+    assert!(matches!(err, MobileError::Network { .. }));
+    assert!(store.persisted.lock().unwrap().is_empty());
+    assert!(manager.state.lock().unwrap().session.is_some());
+}
+
+#[test]
+fn rename_local_device_401_expires_session_without_updating_local_name() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    *vault.value.lock().unwrap() = Some(b"stored-session".to_vec());
+    let store = Arc::new(FakeLocalNameStore::default());
+    let manager = manager_with_name_store(repo.clone(), vault.clone(), store.clone());
+    let (base, server) = spawn_http_server(1, |req| {
+        assert!(req.starts_with("PATCH /api/v1/devices/"));
+        (
+            401,
+            r#"{"error":{"code":"unauthorized","message":"token expired"}}"#.to_owned(),
+        )
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    let stale_generation = manager.current_generation();
+    manager.state.lock().unwrap().session = Some(stored);
+
+    let err = block_on(manager.rename_local_device("Requested".to_owned()))
+        .expect_err("401 must surface as auth failure");
+    server.join().expect("server thread");
+    assert!(matches!(err, MobileError::AuthFailed { .. }));
+    assert!(manager.state.lock().unwrap().session.is_none());
+    assert!(vault.value.lock().unwrap().is_none());
+    assert_eq!(repo.clear_scope_calls.load(Ordering::SeqCst), 1);
+    assert!(manager.current_generation() > stale_generation);
+    assert!(store.persisted.lock().unwrap().is_empty());
+}
+
+#[test]
+fn rename_local_device_signed_out_persists_clean_name_locally() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    let store = Arc::new(FakeLocalNameStore::default());
+    let manager = manager_with_name_store(repo, vault, store.clone());
+
+    let name = block_on(manager.rename_local_device("  New Phone  ".to_owned()))
+        .expect("signed-out rename should persist locally");
+    assert_eq!(name, "New Phone");
+    assert_eq!(
+        store.persisted.lock().unwrap().as_slice(),
+        &["New Phone".to_owned()]
+    );
+    let blank = block_on(manager.rename_local_device("   ".to_owned()))
+        .expect_err("blank name must be rejected");
+    assert!(matches!(blank, MobileError::InvalidArgument { .. }));
+    assert_eq!(store.persisted.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn sync_401_on_register_expires_vault_memory_session_and_account_devices() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    *vault.value.lock().unwrap() = Some(b"stored-session".to_vec());
+    let manager = manager_with(Arc::clone(&repo), Arc::clone(&vault));
+    let (base, server) = spawn_http_server(1, |req| {
+        assert!(req.starts_with("POST /api/v1/devices/register"));
+        (
+            401,
+            r#"{"error":{"code":"unauthorized","message":"expired"}}"#.to_owned(),
+        )
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    let expected_generation = manager.current_generation();
+    manager.state.lock().unwrap().session = Some(stored);
+
+    let err = block_on(manager.sync_devices_internal("Phone", &local_peer_addr()))
+        .expect_err("401 on register must fail sync");
+    server.join().expect("server thread");
+    assert!(matches!(err, MobileError::AuthFailed { .. }));
+    assert!(manager.state.lock().unwrap().session.is_none());
+    assert!(vault.value.lock().unwrap().is_none());
+    assert_eq!(repo.clear_scope_calls.load(Ordering::SeqCst), 1);
+    assert!(manager.current_generation() > expected_generation);
+}
+
+#[test]
+fn sync_401_on_list_expires_vault_memory_session_and_account_devices() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    *vault.value.lock().unwrap() = Some(b"stored-session".to_vec());
+    let manager = manager_with(Arc::clone(&repo), Arc::clone(&vault));
+    let (base, server) = spawn_http_server(2, |req| {
+        if req.starts_with("POST /api/v1/devices/register") {
+            (200, "{}".to_owned())
+        } else {
+            assert!(req.starts_with("GET /api/v1/devices"));
+            (
+                401,
+                r#"{"error":{"code":"unauthorized","message":"expired"}}"#.to_owned(),
+            )
+        }
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    let expected_generation = manager.current_generation();
+    manager.state.lock().unwrap().session = Some(stored);
+
+    let err = block_on(manager.sync_devices_internal("Phone", &local_peer_addr()))
+        .expect_err("401 on list must fail sync");
+    server.join().expect("server thread");
+    assert!(matches!(err, MobileError::AuthFailed { .. }));
+    assert!(manager.state.lock().unwrap().session.is_none());
+    assert!(vault.value.lock().unwrap().is_none());
+    assert_eq!(repo.clear_scope_calls.load(Ordering::SeqCst), 1);
+    assert!(manager.current_generation() > expected_generation);
+}
+
+#[test]
+fn sync_401_on_me_expires_vault_memory_session_and_account_devices() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    *vault.value.lock().unwrap() = Some(b"stored-session".to_vec());
+    let manager = manager_with(Arc::clone(&repo), Arc::clone(&vault));
+    let (base, server) = spawn_http_server(1, |req| {
+        assert!(req.starts_with("GET /api/v1/auth/me"));
+        (
+            401,
+            r#"{"error":{"code":"unauthorized","message":"expired"}}"#.to_owned(),
+        )
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    stored.user_id = None;
+    let expected_generation = manager.current_generation();
+    manager.state.lock().unwrap().session = Some(stored);
+
+    let err = block_on(manager.sync_devices_internal("Phone", &local_peer_addr()))
+        .expect_err("401 on me must fail sync");
+    server.join().expect("server thread");
+    assert!(matches!(err, MobileError::AuthFailed { .. }));
+    assert!(manager.state.lock().unwrap().session.is_none());
+    assert!(vault.value.lock().unwrap().is_none());
+    assert_eq!(repo.clear_scope_calls.load(Ordering::SeqCst), 0);
+    assert!(manager.current_generation() > expected_generation);
+}
+
+#[test]
+fn delete_synced_device_updates_vault_trusted_endpoints_and_count_for_restart() {
+    let repo = Arc::new(FakeDeviceRepo::default());
+    let vault = Arc::new(FakeVault::default());
+    let store = Arc::new(FakeLocalNameStore::default());
+    let manager = manager_with_name_store(repo.clone(), vault.clone(), store);
+    let ep_keep = EndpointIdentity::parse("2".repeat(32)).unwrap();
+    let ep_del = EndpointIdentity::parse("3".repeat(32)).unwrap();
+    let deleted_endpoint = ep_del.as_str().to_owned();
+    let deleted_for_server = deleted_endpoint.clone();
+    let (base, server) = spawn_http_server(1, move |req| {
+        assert!(req.starts_with(&format!("DELETE /api/v1/devices/{deleted_for_server}")));
+        (200, "{}".to_owned())
+    });
+    let mut stored = account();
+    stored.server_url = base;
+    stored.trusted_host_endpoints = vec![ep_keep.as_str().to_owned(), deleted_endpoint.clone()];
+    stored.synced_host_count = 2;
+    repo.devices
+        .lock()
+        .unwrap()
+        .push(device('3', "Deleted Host"));
+    {
+        let mut guard = manager.state.lock().unwrap();
+        guard
+            .trusted_host_endpoints
+            .insert(ep_keep.as_str().to_owned());
+        guard
+            .trusted_host_endpoints
+            .insert(deleted_endpoint.clone());
+        guard.synced_host_count = 2;
+        guard.session = Some(stored);
+    }
+
+    block_on(manager.delete_synced_device(ep_del.as_str())).expect("delete should succeed");
+    server.join().expect("server thread");
+    assert_eq!(manager.snapshot().synced_host_count, 1);
+    {
+        let guard = manager.state.lock().unwrap();
+        assert!(!guard.trusted_host_endpoints.contains(ep_del.as_str()));
+        assert!(guard.trusted_host_endpoints.contains(ep_keep.as_str()));
+        assert_eq!(guard.synced_host_count, 1);
+    }
+    let persisted: StoredMobileAccount = serde_json::from_slice(
+        vault
+            .value
+            .lock()
+            .unwrap()
+            .as_deref()
+            .expect("vault should contain updated session"),
+    )
+    .expect("persisted session json");
+    assert_eq!(
+        persisted.trusted_host_endpoints,
+        vec![ep_keep.as_str().to_owned()]
+    );
+    assert_eq!(persisted.synced_host_count, 1);
+
+    let rebooted = manager_with_name_store(
+        Arc::new(FakeDeviceRepo::default()),
+        vault,
+        Arc::new(FakeLocalNameStore::default()),
+    );
+    assert!(block_on(rebooted.hydrate_cached_session_from_vault()));
+    let guard = rebooted.state.lock().unwrap();
+    assert!(!guard.trusted_host_endpoints.contains(ep_del.as_str()));
+    assert!(guard.trusted_host_endpoints.contains(ep_keep.as_str()));
+    assert_eq!(guard.synced_host_count, 1);
 }

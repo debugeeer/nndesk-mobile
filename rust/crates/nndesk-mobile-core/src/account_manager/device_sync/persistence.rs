@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use chrono::{DateTime, Utc};
-use nndesk_domain::{AccountHostSnapshot, AccountScope};
+use nndesk_domain::{AccountHostSnapshot, AccountScope, EndpointIdentity};
 
 use super::super::{MOBILE_ACCOUNT_VAULT_KEY, MobileAccountManager, StoredMobileAccount};
 use crate::error::MobileError;
@@ -42,6 +42,40 @@ impl MobileAccountManager {
             return Err(err.into());
         }
         Ok(())
+    }
+
+    /// 删除账号主机时先把更新后的会话（信任端点与主机计数）写入 Vault，再删除 SQLite 账号关联；
+    /// SQLite 失败时恢复旧 Vault，确保重启不会复活已删除主机的信任列表或计数。
+    pub(crate) async fn persist_deleted_account_host(
+        &self,
+        scope: &AccountScope,
+        endpoint: &EndpointIdentity,
+        updated: &StoredMobileAccount,
+    ) -> Result<bool, MobileError> {
+        let encoded = serde_json::to_vec(updated)
+            .map_err(|err| MobileError::storage(format!("序列化删除后账号凭据失败：{err}")))?;
+        let previous_vault = self.vault.load_secret(MOBILE_ACCOUNT_VAULT_KEY).await?;
+        if let Err(err) = self
+            .vault
+            .store_secret(MOBILE_ACCOUNT_VAULT_KEY, &encoded)
+            .await
+        {
+            return Err(err.into());
+        }
+        match self
+            .device_repo
+            .remove_single_account_host(scope, endpoint)
+            .await
+        {
+            Ok(removed) => Ok(removed),
+            Err(err) => {
+                let primary: MobileError = err.into();
+                if let Err(rollback) = self.restore_vault(previous_vault.as_deref()).await {
+                    return Err(with_rollback_error(primary, rollback));
+                }
+                Err(primary)
+            }
+        }
     }
 
     async fn restore_vault(&self, previous: Option<&[u8]>) -> Result<(), MobileError> {

@@ -6,7 +6,10 @@
 //! @author kongweiguang
 
 mod device_sync;
+mod local_device;
 mod mutations;
+
+pub(crate) use local_device::{LocalDeviceNameStore, RuntimeLocalDeviceNameStore};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -123,6 +126,8 @@ pub struct MobileAccountManager {
     pub(super) session_op_lock: tokio::sync::Mutex<()>,
     pub(super) session_generation: AtomicU64,
     pub(super) state: Mutex<AccountMemoryState>,
+    /// 本机设备名持久化端口；由运行时注入以同步 `settings.toml` 与内存缓存，轻量测试可缺省。
+    pub(super) local_name_store: Option<Arc<dyn LocalDeviceNameStore>>,
 }
 
 impl MobileAccountManager {
@@ -145,11 +150,21 @@ impl MobileAccountManager {
             session_op_lock: tokio::sync::Mutex::new(()),
             session_generation: AtomicU64::new(0),
             state: Mutex::new(AccountMemoryState::default()),
+            local_name_store: None,
         })
     }
 
+    /// 注入运行时设置存储适配器，使本机重命名与权威名称回拉可原子更新 `settings.device_name`。
+    pub(crate) fn with_local_device_name_store(
+        mut self,
+        store: Arc<dyn LocalDeviceNameStore>,
+    ) -> Self {
+        self.local_name_store = Some(store);
+        self
+    }
+
     /// 读取当前会话代次；登出、401 失效与新账号提交都会推进代次。
-    pub(super) fn current_generation(&self) -> u64 {
+    pub(crate) fn current_generation(&self) -> u64 {
         self.session_generation.load(Ordering::SeqCst)
     }
 
@@ -464,11 +479,18 @@ impl MobileAccountManager {
         server_url: &str,
         username: &str,
         password: &str,
+        expected_generation: u64,
     ) -> Result<StoredMobileAccount, MobileError> {
         let clean_url = MobileServerClient::normalize_base_url(server_url)?;
+        if self.current_generation() != expected_generation {
+            return Err(MobileError::Cancelled {
+                reason: "账号会话已切换或退出，已丢弃过期登录请求".to_owned(),
+            });
+        }
         let client = self.client_for_current_certs();
         let auth = client.login_account(&clean_url, username, password).await?;
-        self.stage_authenticated_account(&clean_url, auth).await
+        self.stage_authenticated_account(&clean_url, auth, expected_generation)
+            .await
     }
 
     /// 注册自建服新账号并暂存凭据；提交时机与登录共用同一条事务边界。
@@ -478,13 +500,20 @@ impl MobileAccountManager {
         username: &str,
         password: &str,
         invite_code: Option<&str>,
+        expected_generation: u64,
     ) -> Result<StoredMobileAccount, MobileError> {
         let clean_url = MobileServerClient::normalize_base_url(server_url)?;
+        if self.current_generation() != expected_generation {
+            return Err(MobileError::Cancelled {
+                reason: "账号会话已切换或退出，已丢弃过期注册请求".to_owned(),
+            });
+        }
         let client = self.client_for_current_certs();
         let auth = client
             .register_account(&clean_url, username, password, invite_code)
             .await?;
-        self.stage_authenticated_account(&clean_url, auth).await
+        self.stage_authenticated_account(&clean_url, auth, expected_generation)
+            .await
     }
 
     /// 立即清空全部会话相关内存态，但保留设备簿中的本地设备与来源标记。
@@ -503,6 +532,19 @@ impl MobileAccountManager {
         guard.trusted_host_endpoints.clear();
         guard.cloud_controllers.clear();
         guard.cloud_host_endpoints.clear();
+    }
+
+    /// 当前代次仍有效时立即撤销内存会话、Vault 凭据与账号设备关联缓存；调用方须持有 `session_op_lock`。
+    async fn expire_session_locked(&self, scope: Option<AccountScope>) {
+        self.revoke_memory_session();
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(scope) = &scope
+            && let Err(err) = self.device_repo.clear_account_scope(scope).await
+        {
+            self.diagnostics
+                .record("account", format!("清理失效账号设备关联失败：{err}"));
+        }
+        let _ = self.vault.delete_secret(MOBILE_ACCOUNT_VAULT_KEY).await;
     }
 
     /// 仅当代次与令牌仍匹配时将 401 会话判为失效，防止延迟 401 清除新登录账号。
@@ -526,15 +568,28 @@ impl MobileAccountManager {
                 .filter(|id| !id.trim().is_empty())
                 .map(|id| AccountScope::new(session.server_url.clone(), id))
         };
-        self.revoke_memory_session();
-        self.session_generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(scope) = &scope
-            && let Err(err) = self.device_repo.clear_account_scope(scope).await
-        {
-            self.diagnostics
-                .record("account", format!("清理失效账号设备关联失败：{err}"));
+        self.expire_session_locked(scope).await;
+        true
+    }
+
+    /// 同步请求收到 401 时按发起时捕获的代次失效当前会话，防止延迟响应误伤已切换的新登录。
+    pub(crate) async fn expire_session_if_generation(&self, expected_generation: u64) -> bool {
+        let _op = self.session_op_lock.lock().await;
+        if self.current_generation() != expected_generation {
+            return false;
         }
-        let _ = self.vault.delete_secret(MOBILE_ACCOUNT_VAULT_KEY).await;
+        let scope = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = guard.session.as_ref() else {
+                return false;
+            };
+            session
+                .user_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| AccountScope::new(session.server_url.clone(), id))
+        };
+        self.expire_session_locked(scope).await;
         true
     }
 

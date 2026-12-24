@@ -972,6 +972,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_remote_apps_v2(
     ): Int
+    external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_load_device_snapshot_async(
+    ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_load_settings(
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_local_endpoint_id(
@@ -999,6 +1001,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_remove_recent_peer(
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_rename_device(
+    ): Int
+    external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_rename_local_device(
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_save_recent_peer(
     ): Int
@@ -1261,6 +1265,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_list_remote_apps_v2(`ptr`: Long,`target`: RustBuffer.ByValue,
     ): Long
+    external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_load_device_snapshot_async(`ptr`: Long,
+    ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_load_settings(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_local_endpoint_id(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1288,6 +1294,8 @@ internal object UniffiLib {
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_remove_recent_peer(`ptr`: Long,`endpointId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_rename_device(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`newName`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_rename_local_device(`ptr`: Long,`newName`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_save_recent_peer(`ptr`: Long,`endpointId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`ticketOrId`: RustBuffer.ByValue,`os`: RustBuffer.ByValue,`starred`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1725,6 +1733,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_list_remote_apps_v2() and 0xFFFF) != 40313) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_load_device_snapshot_async() and 0xFFFF) != 64291) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_load_settings() and 0xFFFF) != 12758) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1765,6 +1776,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_rename_device() and 0xFFFF) != 15354) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_rename_local_device() and 0xFFFF) != 1563) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobilecoreruntime_save_recent_peer() and 0xFFFF) != 54292) {
@@ -2695,6 +2709,11 @@ public interface MobileCoreRuntimeInterface {
     suspend fun `listRemoteAppsV2`(`target`: MobileToolTarget): List<MobileRemoteAppItem>
     
     /**
+     * 异步返回完整设备快照：在 Tokio Reactor 上等待 SQLite 与 LAN 发现，避免宿主线程 `block_on` 卡顿。
+     */
+    suspend fun `loadDeviceSnapshotAsync`(): MobileDeviceSnapshotDto
+    
+    /**
      * 读取当前生效的移动端偏好设置。
      */
     fun `loadSettings`(): MobileSettings
@@ -2763,6 +2782,11 @@ public interface MobileCoreRuntimeInterface {
      * 重命名本地设备簿中的指定设备。
      */
     suspend fun `renameDevice`(`deviceId`: kotlin.String, `newName`: kotlin.String): MobileDeviceItem
+    
+    /**
+     * 重命名本机移动设备：已登录时服务端优先 PATCH，成功后才更新本地设置；未登录时仅本地持久化。
+     */
+    suspend fun `renameLocalDevice`(`newName`: kotlin.String): kotlin.String
     
     /**
      * 保存或更新一条最近连接胶囊记录（支持切换星标）。
@@ -3309,6 +3333,30 @@ open class MobileCoreRuntime: Disposable, AutoCloseable, MobileCoreRuntimeInterf
 
     
     /**
+     * 异步返回完整设备快照：在 Tokio Reactor 上等待 SQLite 与 LAN 发现，避免宿主线程 `block_on` 卡顿。
+     */
+    @Throws(MobileException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `loadDeviceSnapshotAsync`() : MobileDeviceSnapshotDto {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_load_device_snapshot_async(
+                uniffiHandle,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_nndesk_mobile_core_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeMobileDeviceSnapshotDto.lift(it) },
+        // Error FFI converter
+        MobileException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * 读取当前生效的移动端偏好设置。
      */override fun `loadSettings`(): MobileSettings {
             return FfiConverterTypeMobileSettings.lift(
@@ -3617,6 +3665,31 @@ open class MobileCoreRuntime: Disposable, AutoCloseable, MobileCoreRuntimeInterf
         { future -> UniffiLib.ffi_nndesk_mobile_core_rust_future_free_rust_buffer(future) },
         // lift function
         { FfiConverterTypeMobileDeviceItem.lift(it) },
+        // Error FFI converter
+        MobileException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * 重命名本机移动设备：已登录时服务端优先 PATCH，成功后才更新本地设置；未登录时仅本地持久化。
+     */
+    @Throws(MobileException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `renameLocalDevice`(`newName`: kotlin.String) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobilecoreruntime_rename_local_device(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`newName`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_nndesk_mobile_core_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
         // Error FFI converter
         MobileException.ErrorHandler,
     )
@@ -9564,6 +9637,48 @@ public object FfiConverterTypeMobileDeviceItem: FfiConverterRustBuffer<MobileDev
             FfiConverterOptionalInt.write(value.`wolPort`, buf)
             FfiConverterBoolean.write(value.`sameAccountTrusted`, buf)
             FfiConverterOptionalLong.write(value.`lastSeenUnixSecs`, buf)
+    }
+}
+
+
+
+/**
+ * 异步设备目录单次往返快照：同时返回可交互设备列表与“更多”只读投影，
+ * 供 Android / iOS 在主线程外通过 `load_device_snapshot_async` 无阻塞加载。
+ */
+data class MobileDeviceSnapshotDto (
+    var `devices`: List<MobileDeviceItem>
+    , 
+    var `moreDevices`: List<MobileDeviceInfoItem>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileDeviceSnapshotDto: FfiConverterRustBuffer<MobileDeviceSnapshotDto> {
+    override fun read(buf: ByteBuffer): MobileDeviceSnapshotDto {
+        return MobileDeviceSnapshotDto(
+            FfiConverterSequenceTypeMobileDeviceItem.read(buf),
+            FfiConverterSequenceTypeMobileDeviceInfoItem.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileDeviceSnapshotDto) = (
+            FfiConverterSequenceTypeMobileDeviceItem.allocationSize(value.`devices`) +
+            FfiConverterSequenceTypeMobileDeviceInfoItem.allocationSize(value.`moreDevices`)
+    )
+
+    override fun write(value: MobileDeviceSnapshotDto, buf: ByteBuffer) {
+            FfiConverterSequenceTypeMobileDeviceItem.write(value.`devices`, buf)
+            FfiConverterSequenceTypeMobileDeviceInfoItem.write(value.`moreDevices`, buf)
     }
 }
 

@@ -200,6 +200,14 @@ impl MobileDeviceItem {
     }
 }
 
+/// 异步设备目录单次往返快照：同时返回可交互设备列表与“更多”只读投影，
+/// 供 Android / iOS 在主线程外通过 `load_device_snapshot_async` 无阻塞加载。
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct MobileDeviceSnapshotDto {
+    pub devices: Vec<MobileDeviceItem>,
+    pub more_devices: Vec<MobileDeviceInfoItem>,
+}
+
 /// “更多”页只读设备类别，刻意不携带设备主键、连接或修改能力。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
 pub enum MobileDeviceInfoKind {

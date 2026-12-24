@@ -20,7 +20,7 @@ use nndesk_infrastructure::{
 };
 
 use crate::{
-    account_manager::MobileAccountManager,
+    account_manager::{MobileAccountManager, RuntimeLocalDeviceNameStore},
     assist_parser::RecentPeersStore,
     error::MobileError,
     runtime::{
@@ -86,7 +86,7 @@ impl MobileCoreRuntime {
         let extra_prefs = MobileExtraPrefs::load(layout.root());
 
         let client_os = resolve_mobile_client_os(config.client_os.as_deref()).to_owned();
-        let (app_settings, transport_hub, account) = tokio_rt.block_on(async {
+        let (app_settings, cached_settings, transport_hub, account) = tokio_rt.block_on(async {
             let seed = identity_store.load_or_create_seed().await?;
             let mut settings = settings_store.load().await.unwrap_or_default();
             if settings.revision == 0 {
@@ -108,17 +108,25 @@ impl MobileCoreRuntime {
                 cached_relay_hint,
             );
             let hub = MobileTransportHub::bind_initial(*seed, initial_policy, initial_hint).await?;
-            let acct = Arc::new(MobileAccountManager::new(
-                vault.clone(),
-                device_repo.clone(),
-                diagnostics.clone(),
-                hub.local_peer_address().endpoint_id,
-                client_os.clone(),
-            )?);
+            let cached_settings = Arc::new(Mutex::new(settings.clone()));
+            let local_name_store = Arc::new(RuntimeLocalDeviceNameStore::new(
+                settings_store.clone(),
+                Arc::clone(&cached_settings),
+            ));
+            let acct = Arc::new(
+                MobileAccountManager::new(
+                    vault.clone(),
+                    device_repo.clone(),
+                    diagnostics.clone(),
+                    hub.local_peer_address().endpoint_id,
+                    client_os.clone(),
+                )?
+                .with_local_device_name_store(local_name_store),
+            );
             // 同步预热加密 Vault 中上次已验证的账号态与同账号免密白名单（纯本地 I/O），
             // 消除冷启动首屏竞态与启动瞬间弱网/局域网场景下的免密误判。
             let _ = acct.hydrate_cached_session_from_vault().await;
-            Ok::<_, MobileError>((settings, hub, acct))
+            Ok::<_, MobileError>((settings, cached_settings, hub, acct))
         })?;
 
         diagnostics.record(
@@ -135,7 +143,7 @@ impl MobileCoreRuntime {
             cache_dir,
             client_os,
             settings_store,
-            cached_settings: Mutex::new(app_settings.clone()),
+            cached_settings,
             extra_prefs: Mutex::new(extra_prefs),
             device_repo,
             directory,

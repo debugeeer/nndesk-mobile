@@ -110,7 +110,7 @@ pub struct ServerMeDto {
 }
 
 /// 服务端返回的设备视图（兼容 v1 与 v2 `role` 扩展字段）。
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct ServerDeviceDto {
     pub endpoint_id: String,
     pub name: String,
@@ -173,9 +173,14 @@ pub struct PatchMobileDeviceRequest {
 }
 
 /// 移动端注册为主控节点的结果：区分新版服务端成功绑定与旧版服务端 400/422 优雅降级。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// 新版服务端 2xx 响应会返回本机主控的权威设备快照；兼容空响应或仅返回 `{}` 的旧网关处理为 `None`，
+/// 使调用方仍可回退到后续 `list_host_devices` 拉取权威名称。
+// 保留 `Option<ServerDeviceDto>` 直接值契约供调用方按 Some(dto) 提取权威快照，且仅同步单次路径内短时存在。
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControllerRegisterOutcome {
-    Registered,
+    Registered(Option<ServerDeviceDto>),
     LegacyServerFallback,
 }
 
@@ -333,7 +338,17 @@ impl MobileServerClient {
 
         let status = resp.status();
         if status.is_success() {
-            return Ok(ControllerRegisterOutcome::Registered);
+            // 新版服务端返回 `ServerDeviceDto` 作为本机主控权威快照；空响应/`null`/畸形兼容体一律降为 `None`，
+            // 不阻断后续设备列表同步，也避免把兼容旧网关的 200 误判为注册失败。
+            let body = resp.bytes().await.unwrap_or_default();
+            let dto = if body.iter().all(u8::is_ascii_whitespace) {
+                None
+            } else {
+                serde_json::from_slice::<Option<ServerDeviceDto>>(&body)
+                    .ok()
+                    .flatten()
+            };
+            return Ok(ControllerRegisterOutcome::Registered(dto));
         }
         let body = resp.bytes().await.unwrap_or_default();
         if is_legacy_controller_register_error(status, &body) {
@@ -581,8 +596,24 @@ fn decode_api_error(status: StatusCode, raw: &[u8]) -> MobileError {
     {
         return registration_error(kind, raw_text.into_owned());
     }
-    MobileError::Network {
-        reason: format!("服务器返回 HTTP {}", status.as_u16()),
+    // 非 JSON 旧版网关/代理也可能直接返回 401/404，按 HTTP 状态保持与结构化错误一致的分类。
+    let detail = {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            format!("服务器返回 HTTP {}", status.as_u16())
+        } else {
+            format!("服务器返回 HTTP {}：{trimmed}", status.as_u16())
+        }
+    };
+    match status {
+        StatusCode::UNAUTHORIZED => MobileError::AuthFailed { reason: detail },
+        StatusCode::FORBIDDEN => MobileError::PermissionDenied { reason: detail },
+        StatusCode::BAD_REQUEST => MobileError::InvalidArgument { reason: detail },
+        StatusCode::NOT_FOUND => MobileError::NotFound { reason: detail },
+        StatusCode::CONFLICT => MobileError::Conflict { reason: detail },
+        _ => MobileError::Network {
+            reason: format!("服务器返回 HTTP {}", status.as_u16()),
+        },
     }
 }
 
@@ -636,6 +667,16 @@ mod tests {
             legacy_closed,
             MobileError::RegistrationClosed { .. }
         ));
+    }
+
+    #[test]
+    fn plain_http_401_fallback_maps_to_auth_failed() {
+        let err = decode_api_error(StatusCode::UNAUTHORIZED, b"token expired");
+        assert!(matches!(err, MobileError::AuthFailed { .. }));
+        let empty = decode_api_error(StatusCode::UNAUTHORIZED, b"");
+        assert!(matches!(empty, MobileError::AuthFailed { .. }));
+        let missing = decode_api_error(StatusCode::NOT_FOUND, b"no route");
+        assert!(matches!(missing, MobileError::NotFound { .. }));
     }
 
     #[test]
