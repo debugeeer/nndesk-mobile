@@ -304,6 +304,10 @@ final class WaveCDeviceSnapshotAndRenameTests: XCTestCase {
             XCTAssertEqual(store.accountError, "登录已过期，请重新登录")
             XCTAssertEqual(toasts.last?.text, "登录已过期，请重新登录")
             XCTAssertEqual(toasts.last?.style, .warning)
+            if mutation == .rename {
+                XCTAssertEqual(toasts.filter { $0.text == "登录已过期，请重新登录" }.count, 1)
+                XCTAssertFalse(toasts.contains { $0.style == .error && $0.text.contains("401") })
+            }
         }
     }
 

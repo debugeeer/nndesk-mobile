@@ -428,7 +428,7 @@ public final class ConsoleStore {
         }
         let identity = AccountIdentity(account)
         do {
-            let updated = try await renameDeviceThrowing(deviceId: deviceId, newName: trimmed)
+            let updated = try await performRenameDevice(deviceId: deviceId, newName: trimmed)
             onToast?("已重命名为「\(updated.name)」", .success)
             return true
         } catch {
@@ -437,22 +437,27 @@ public final class ConsoleStore {
         }
     }
 
-    /// 抛出真实错误的设备重命名入口，供 SwiftUI 表单保留草稿并展示内联错误。
+    /// 抛出真实错误的设备重命名入口；认证失效仅在此入口处理一次，供表单保留草稿。
     @discardableResult
     public func renameDeviceThrowing(deviceId: String, newName: String) async throws -> DeviceItem {
-        guard let backend else {
-            throw NSError(domain: "NnDeskIOSCore", code: 503, userInfo: [NSLocalizedDescriptionKey: "核心引擎尚未就绪"])
-        }
-        let normalized = try DeviceNameValidator.normalize(newName)
         let identity = AccountIdentity(account)
         do {
-            let updated = try await backend.renameDevice(deviceId: deviceId, newName: normalized)
-            replaceDeviceInList(updated)
-            return updated
+            return try await performRenameDevice(deviceId: deviceId, newName: newName)
         } catch {
             _ = await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity)
             throw error
         }
+    }
+
+    /// 重命名核心只负责校验、写回和更新列表，不捕获错误，避免嵌套入口重复发布 Toast。
+    private func performRenameDevice(deviceId: String, newName: String) async throws -> DeviceItem {
+        guard let backend else {
+            throw NSError(domain: "NnDeskIOSCore", code: 503, userInfo: [NSLocalizedDescriptionKey: "核心引擎尚未就绪"])
+        }
+        let normalized = try DeviceNameValidator.normalize(newName)
+        let updated = try await backend.renameDevice(deviceId: deviceId, newName: normalized)
+        replaceDeviceInList(updated)
+        return updated
     }
 
     /// 本机移动设备重命名：服务端优先写回并返回权威名称，成功后立即更新本机设置与只读投影显示。

@@ -412,8 +412,12 @@ internal class RustAccountCoordinator(
             runCatching { runtime.logoutAccount() }
                 .onSuccess { result ->
                     onAccountSessionChanged()
+                    if (result.localCleared) {
+                        // 本地会话已确认退出：先同步清空旧账号投影，再允许任何异步补载，失败也不得恢复登录态。
+                        state.update { it.clearAccountSessionProjection() }
+                    }
                     refreshMoreDevices()
-                    reloadSnapshotAwaitable(true)
+                    runCatching { reloadSnapshotAwaitable(true) }
                     val (message, isError) = logoutFeedback(result)
                     state.update { current ->
                         current.copy(

@@ -369,4 +369,94 @@ class RustAccountCoordinatorTest {
             scope.cancel()
         }
     }
+
+    /** 主动登出后设备库抛错，旧账号投影也必须已经同步清空，不能等待补载成功才退出。 */
+    @Test
+    fun `active logout clears account projection even when device reload throws`() = runBlocking {
+        val runtime = mock(MobileCoreRuntime::class.java)
+        val result = MobileLogoutResult(
+            localCleared = true,
+            localError = null,
+            remoteUnbindAttempted = true,
+            remoteUnbindSucceeded = true,
+            remoteUnbindError = null,
+            tokenLogoutAttempted = true,
+            tokenLogoutSucceeded = true,
+            tokenLogoutError = null,
+        )
+        doAnswer { result }.`when`(runtime).logoutAccount()
+        val localDevice = DeviceCardUi(
+            deviceId = "local-saved",
+            endpointId = "local-ep",
+            name = "本地保留设备",
+            discoverySource = DiscoverySourceUi.SAVED,
+        )
+        val accountDevice = DeviceCardUi(
+            deviceId = "account-host",
+            endpointId = "host-ep",
+            name = "旧账号主机",
+            discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+        )
+        val localInfo = DeviceInfoItemUi(
+            endpointId = "local-ep",
+            name = "本机",
+            kind = DeviceInfoKindUi.LOCAL_CONTROLLER,
+            platform = "android",
+            online = true,
+            lastSeenEpochSecs = null,
+            relayUrl = null,
+            directAddrs = emptyList(),
+            isLocal = true,
+        )
+        val remoteInfo = localInfo.copy(
+            endpointId = "remote-controller",
+            kind = DeviceInfoKindUi.DESKTOP_CONTROLLER,
+            isLocal = false,
+        )
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                devices = listOf(localDevice, accountDevice),
+                lanPeers = listOf(accountDevice),
+                moreDevices = listOf(localInfo, remoteInfo),
+                expandedDeviceId = accountDevice.deviceId,
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://sync.example.com",
+                    username = "kong",
+                    syncedDeviceCount = 1,
+                ),
+            ),
+        )
+        var lastBanner: Pair<String, Boolean>? = null
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val coordinator = RustAccountCoordinator(
+            runtime = runtime,
+            scope = scope,
+            state = state,
+            reloadSnapshot = {},
+            emitBanner = { message, isError -> lastBanner = message to isError },
+            reloadSnapshotAwaitable = {
+                throw IllegalStateException("device database load failed")
+            },
+        )
+        try {
+            coordinator.logoutAccount()
+            job.children.toList().joinAll()
+
+            assertFalse(state.value.account.loggedIn)
+            assertEquals("", state.value.account.username)
+            assertEquals(0, state.value.account.syncedDeviceCount)
+            assertEquals(listOf(localDevice), state.value.devices)
+            assertTrue(state.value.lanPeers.isEmpty())
+            assertEquals(listOf(localInfo), state.value.moreDevices)
+            assertEquals(null, state.value.expandedDeviceId)
+            assertEquals(
+                "已退出登录，本机免密信任已从服务端解绑且令牌已注销" to false,
+                lastBanner,
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
 }

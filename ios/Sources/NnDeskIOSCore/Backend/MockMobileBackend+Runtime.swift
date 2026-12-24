@@ -228,11 +228,11 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public var wakeFailureError: String?
     /// 可选的结构化故障注入；保留原有 String 错误属性，避免破坏现有 Mock 调用方。
     public var failureHandler: (@Sendable (String) async throws -> Void)?
-    public private(set) var refreshHeartbeatCallCount: Int = 0
+    public internal(set) var refreshHeartbeatCallCount: Int = 0
     public private(set) var listDevicesCallCount: Int = 0
     public private(set) var loadDeviceSnapshotCallCount: Int = 0
     public private(set) var renameLocalDeviceCallCount: Int = 0
-    public private(set) var registrationInviteCodes: [String?] = []
+    public internal(set) var registrationInviteCodes: [String?] = []
     public private(set) var networkChangedCount: Int = 0
     public private(set) var lanDiscoveryEnabledFlag: Bool = false
     public private(set) var lastSessionClient: MockRemoteSessionClient?
@@ -356,7 +356,7 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
         if let handler = lock.withLock({ failureHandler }) {
             try await handler("renameDevice")
         }
-        try lock.withLock {
+        return try lock.withLock {
             if let failure = renameFailureError {
                 throw Self.mockError(failure)
             }
@@ -384,7 +384,7 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
             guard !trimmed.isEmpty else {
                 throw Self.mockError("本机设备名称不能为空")
             }
-            guard trimmed.count <= 64 else {
+            guard trimmed.unicodeScalars.count <= 64 else {
                 throw Self.mockError("本机设备名称不能超过 64 个字符")
             }
             let canonical = trimmed
@@ -400,7 +400,7 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
         if let handler = lock.withLock({ failureHandler }) {
             try await handler("setDeviceFavorite")
         }
-        try lock.withLock {
+        return try lock.withLock {
             if let failure = favoriteFailureError {
                 throw Self.mockError(failure)
             }
@@ -416,7 +416,7 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
         if let handler = lock.withLock({ failureHandler }) {
             try await handler("configureDeviceWol")
         }
-        try lock.withLock {
+        return try lock.withLock {
             if let failure = wolFailureError {
                 throw Self.mockError(failure)
             }
@@ -447,7 +447,7 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
         if let handler = lock.withLock({ failureHandler }) {
             try await handler("deleteDevice")
         }
-        try lock.withLock {
+        return try lock.withLock {
             if let failure = deleteFailureError {
                 throw Self.mockError(failure)
             }

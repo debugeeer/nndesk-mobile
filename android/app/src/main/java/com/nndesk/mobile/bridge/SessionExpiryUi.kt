@@ -26,11 +26,10 @@ internal fun isSessionAuthFailure(error: Throwable): Boolean {
 }
 
 /**
- * 在已经确认内核会话失效后清理账号残留并写入过期提示：
- * - 账号主机与「更多」远端主控端不可继续展示，仅保留本机只读条目与未受影响的本地设备；
- * - 账号状态回到未登录并展示可恢复的重新登录提示，顶部横幅同步告知。
+ * 同步清除旧账号投影：账号主机与远端主控端立即移除，仅保留本机条目和用户本地设备。
+ * 本函数不写过期或成功文案，由主动登出、401 各自按真实结果反馈，避免补载失败后残留登录态。
  */
-internal fun ConsoleUiState.applySessionExpiredNotice(): ConsoleUiState {
+internal fun ConsoleUiState.clearAccountSessionProjection(): ConsoleUiState {
     val remainingDevices = devices.filterNot { it.discoverySource == DiscoverySourceUi.ACCOUNT_SYNC }
     return copy(
         devices = remainingDevices,
@@ -47,8 +46,19 @@ internal fun ConsoleUiState.applySessionExpiredNotice(): ConsoleUiState {
             probing = false,
             authenticating = false,
             syncing = false,
-            errorMessage = SESSION_EXPIRED_NOTICE,
+            errorMessage = null,
         ),
+        bannerMessage = null,
+        bannerIsError = false,
+        bannerFromInitialization = false,
+    )
+}
+
+/** 401 在通用登出投影清理后追加过期提示；主动登出可复用清理但使用自己的真实结果文案。 */
+internal fun ConsoleUiState.applySessionExpiredNotice(): ConsoleUiState {
+    val cleared = clearAccountSessionProjection()
+    return cleared.copy(
+        account = cleared.account.copy(errorMessage = SESSION_EXPIRED_NOTICE),
         bannerMessage = SESSION_EXPIRED_NOTICE,
         bannerIsError = true,
         bannerFromInitialization = false,

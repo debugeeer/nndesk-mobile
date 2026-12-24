@@ -28,7 +28,7 @@ public enum DeviceNameValidator {
         guard !trimmed.isEmpty else {
             throw DeviceNameValidationError.empty
         }
-        guard trimmed.count <= maxLength else {
+        guard trimmed.unicodeScalars.count <= maxLength else {
             throw DeviceNameValidationError.tooLong(max: maxLength)
         }
         return trimmed

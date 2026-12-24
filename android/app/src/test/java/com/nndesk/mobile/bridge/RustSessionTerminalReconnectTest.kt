@@ -190,6 +190,66 @@ class RustSessionTerminalReconnectTest {
         }
     }
 
+    /** connect 返回前主动推送 FAILED，验证失败句柄不安装、只回收一次，且 UI 与重试入口仍保留。 */
+    @Test
+    fun `failed callback before connect returns retires session without installing it`() {
+        val sessions = CopyOnWriteArrayList<FakeCoreSession>()
+        val connectionCounts = AtomicInteger(0)
+        val snapshotCalls = AtomicInteger(0)
+        val adapter = RustSessionControllerAdapter(
+            runtime = null,
+            connectRequest = sampleConnectRequest(),
+            initialDisplayName = "Work-PC",
+            initialDeviceId = "dev-early-failed",
+            defaultLandscape = true,
+            clipboardBridge = null,
+            onForegroundStateChanged = { _, _, _ -> },
+            onSessionClosed = {},
+            connectSessionFn = { _, listener ->
+                val session = FakeCoreSession(handle = 900L + sessions.size + 1).apply {
+                    sessionListener = listener
+                    snapshotProvider = {
+                        snapshotCalls.incrementAndGet()
+                        sampleSnapshot(MobileSessionPhase.STREAMING)
+                    }
+                    sessions += this
+                }
+                if (connectionCounts.incrementAndGet() == 1) {
+                    listener.onSessionSnapshotChanged(
+                        sampleSnapshot(MobileSessionPhase.FAILED, lastError = "early terminal failure"),
+                    )
+                }
+                session
+            },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
+            detachVideoSurfaceFn = { _, _ -> },
+            audioPump = SessionAudioPump(
+                pullPlaybackPcm16 = { _, _, _ -> 0 },
+                pushMicPcm16 = { _, _, _ -> false },
+                hardware = NoOpHardware,
+            ),
+        )
+
+        try {
+            waitUntil {
+                sessions.size == 1 &&
+                    sessions[0].closedCount.get() == 1 &&
+                    sessions[0].disconnectReasons.contains("terminal_failed")
+            }
+            assertEquals(1, sessions[0].disconnectReasons.count { it == "terminal_failed" })
+            assertEquals("retired listener must not install or snapshot the returned session", 0, snapshotCalls.get())
+            assertNull(adapter.activeNativeHandleOrNull())
+            assertEquals(SessionLifecyclePhase.FAILED, adapter.state.value.phase)
+            assertEquals("early terminal failure", adapter.state.value.errorMessage)
+
+            adapter.reconnect()
+            waitUntil { sessions.size == 2 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            assertEquals(902L, adapter.activeNativeHandleOrNull())
+        } finally {
+            adapter.disconnect()
+        }
+    }
+
     /** 验证只读观看授权（`grantedFullControl=false`）与本地 `VIEW_ONLY` 严格拦截模式解锁与远端变更，且 FFI 失败回刷真实快照。 */
     @Test
     fun `enforces view only mutation gate and rolls back optimistic toggles on ffi failure`() {

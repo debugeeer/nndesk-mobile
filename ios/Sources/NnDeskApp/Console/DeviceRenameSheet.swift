@@ -85,9 +85,9 @@ public struct DeviceRenameSheet: View {
                             .font(.system(size: 12))
                             .foregroundStyle(colors.subtle)
                         Spacer()
-                        Text("\(form.trimmedName.count)/\(DeviceNameValidator.maxLength)")
+                        Text("\(form.trimmedName.unicodeScalars.count)/\(DeviceNameValidator.maxLength)")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(form.trimmedName.count > DeviceNameValidator.maxLength ? colors.danger : colors.muted)
+                            .foregroundStyle(form.trimmedName.unicodeScalars.count > DeviceNameValidator.maxLength ? colors.danger : colors.muted)
                     }
 
                     if let message = form.errorMessage, !message.isEmpty {

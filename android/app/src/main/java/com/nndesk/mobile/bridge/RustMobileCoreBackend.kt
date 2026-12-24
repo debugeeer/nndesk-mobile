@@ -644,8 +644,8 @@ class RustMobileCoreBackend(
             } else {
                 Log.e("NnDeskCore", "reloadSnapshotNow failed", err)
                 _state.update { current ->
-                    if (current.account.errorMessage == SESSION_EXPIRED_NOTICE) {
-                        // 设备库补载失败不得覆盖已经确认的 401 清理与重新登录提示。
+                    if (!current.account.loggedIn) {
+                        // 主动登出/401 已同步清理账号投影；补载失败只返回 false，不得重建登录态或覆盖最终反馈。
                         current.copy(refreshingDevices = false)
                     } else {
                         current.copy(

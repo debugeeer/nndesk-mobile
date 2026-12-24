@@ -130,6 +130,9 @@ internal class GenerationStateGate(
         true
     }
 
+    /** 仅执行纯内存动作；与安装/摘除共用状态锁，锁序固定为 `stateGate.lock -> surfaceSlot.lock`。 */
+    fun runLocked(action: () -> Unit) = synchronized(lock) { action() }
+
     /** 若 `gen` 仍为当前活跃代次则返回此刻状态快照，否则返回 `null`。 */
     fun stateIfLive(gen: Long): RemoteSessionUiState? = synchronized(lock) {
         if (closed || gen != generation) null else mutableState.value
@@ -315,16 +318,34 @@ internal class RustSessionControllerAdapter(
                     onStaleResultDropped()
                     return@onSuccess
                 }
+                // Rust 可能在 connectSessionFn 返回前已经推送 FAILED；退役监听器不得安装返回的失败句柄。
+                if (listener.isRetired()) {
+                    onTerminalFailure(gen, session, listener)
+                    return@onSuccess
+                }
                 val snap = session.snapshot()
-                // 在 stateGate.lock -> surfaceSlot.lock 内原子绑定 UI 状态与会话句柄，彻底消除 G1 覆盖 G2 句柄及误停音频窗口。
+                // 安装与摘除共用 stateGate.lock；已终态或已退役时不得用晚到的成功快照覆盖 FAILED。
                 val committed = stateGate.commitIfLiveAndRun(
                     gen = gen,
-                    transform = { snap.mergeIntoUiState(it) },
+                    transform = { current ->
+                        if (listener.isRetired() || current.phase == SessionLifecyclePhase.FAILED) {
+                            current
+                        } else {
+                            snap.mergeIntoUiState(current)
+                        }
+                    },
                     onCommittedLocked = {
-                        surfaceSlot.setSession(session, gen)
-                        listener.sessionRef.set(session)
+                        if (!listener.isRetired()) {
+                            surfaceSlot.setSession(session, gen)
+                            listener.sessionRef.set(session)
+                        }
                     },
                 )
+                if (listener.isRetired()) {
+                    // 临界区后再次检查：已安装则按实例身份摘除，未安装则直接回收，二者仅执行一次。
+                    onTerminalFailure(gen, session, listener)
+                    return@onSuccess
+                }
                 if (!committed) {
                     retireSession(session, "superseded_during_snapshot", shutdownMedia = false, ownerGen = gen)
                     onStaleResultDropped()
@@ -410,23 +431,43 @@ internal class RustSessionControllerAdapter(
         failedSession: MobileRemoteSessionInterface?,
         listener: GenerationListener,
     ) {
-        // 回收 disconnect 会同步推送 CLOSED；先原子退役监听器，避免回收回调覆盖 FAILED 和错误文案。
-        if (!listener.markRetired()) return
-        val current = stateGate.stateIfLive(gen) ?: return
-        current.errorMessage?.let { onConnectionFailure(IllegalStateException(it)) }
-        timerJob?.cancel()
-        elevation.reset()
-        val detached = failedSession?.let { surfaceSlot.takeSessionIfSameWithAttachment(it) }
-        if (detached != null) {
-            retireSession(
-                session = detached.session,
-                reason = "terminal_failed",
-                ownerGen = detached.sessionGeneration,
-                attachedHandle = detached.attachedHandle,
-                attachedGeneration = detached.attachedGeneration,
-            )
+        // 监听器退役只控制回调和终态通知；句柄回理由下面的实例级标记独立完成，避免 early FAILED 泄漏。
+        val firstTerminal = listener.markRetired()
+        if (firstTerminal) {
+            val current = stateGate.stateIfLive(gen)
+            current?.errorMessage?.let { onConnectionFailure(IllegalStateException(it)) }
+            timerJob?.cancel()
+            elevation.reset()
         }
-        if (stateGate.isLive(gen)) {
+        val sessionToRetire = failedSession
+        if (sessionToRetire != null && listener.markSessionCleanup(sessionToRetire)) {
+            var detached: DetachedSession? = null
+            var wasInstalled = false
+            stateGate.runLocked {
+                wasInstalled = listener.sessionRef.get() === sessionToRetire
+                detached = surfaceSlot.takeSessionIfSameWithAttachment(sessionToRetire)
+                listener.sessionRef.compareAndSet(sessionToRetire, null)
+            }
+            val retiredDetached = detached
+            if (retiredDetached != null) {
+                retireSession(
+                    session = retiredDetached.session,
+                    reason = "terminal_failed",
+                    ownerGen = retiredDetached.sessionGeneration,
+                    attachedHandle = retiredDetached.attachedHandle,
+                    attachedGeneration = retiredDetached.attachedGeneration,
+                )
+            } else if (!wasInstalled) {
+                // connect 返回前的 FAILED 尚未安装；直接回收，且不触碰音频/Surface。
+                retireSession(
+                    session = sessionToRetire,
+                    reason = "terminal_failed",
+                    ownerGen = gen,
+                    shutdownMedia = false,
+                )
+            }
+        }
+        if (firstTerminal && stateGate.isLive(gen)) {
             onForegroundStateChanged(false, null, false)
         }
     }
@@ -733,9 +774,17 @@ internal class RustSessionControllerAdapter(
     private inner class GenerationListener(private val gen: Long) : MobileSessionListener {
         val sessionRef = AtomicReference<MobileRemoteSessionInterface?>(null)
         private val retired = AtomicBoolean(false)
+        private val cleanupSession = AtomicReference<MobileRemoteSessionInterface?>(null)
 
-        /** 终态回收前调用；只有首次退役的调用方允许继续清理，后续快照/错误/媒体回调全部拦截。 */
+        /** 返回是否首次进入终态，仅用于终态通知去重；后续快照/错误/媒体回调全部拦截。 */
         fun markRetired(): Boolean = retired.compareAndSet(false, true)
+
+        /** 供安装临界区检查；与句柄回收标记分离，避免把“不再接受回调”误当成“已经回收”。 */
+        fun isRetired(): Boolean = retired.get()
+
+        /** 同一监听器所属的会话实例只允许进入一次终态回收，early FAILED 的空句柄不占用该标记。 */
+        fun markSessionCleanup(session: MobileRemoteSessionInterface): Boolean =
+            cleanupSession.compareAndSet(null, session)
 
         override fun onSessionSnapshotChanged(snapshot: MobileSessionSnapshot) {
             if (retired.get()) return
