@@ -80,6 +80,21 @@ internal fun ConsoleUiState.commitSnapshotIfEpochCurrent(
     return commit()
 }
 
+/** 快照补载失败时的统一收敛：仅显式抑制或已有 401 提示时隐藏横幅，普通未登录刷新仍显示可读错误。 */
+internal fun ConsoleUiState.applySnapshotReloadFailure(
+    message: String,
+    suppressErrorBanner: Boolean,
+): ConsoleUiState {
+    if (account.errorMessage == SESSION_EXPIRED_NOTICE || suppressErrorBanner) {
+        return copy(refreshingDevices = false)
+    }
+    return copy(
+        refreshingDevices = false,
+        bannerMessage = message,
+        bannerIsError = true,
+    )
+}
+
 /** 身份快照仅用于判断操作归属，不包含可变的同步或横幅状态。 */
 private data class AccountSessionIdentity(
     val loggedIn: Boolean,

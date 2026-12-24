@@ -448,6 +448,20 @@ class SessionExpiryUiTest {
         assertEquals(SESSION_EXPIRED_NOTICE, state.value.bannerMessage)
     }
 
+    /** 普通未登录刷新保留数据库错误；只有显式抑制参数才隐藏横幅。 */
+    @Test
+    fun `ordinary signed out reload error is visible unless suppression is explicit`() {
+        val ordinary = ConsoleUiState(account = AccountStateUi(loggedIn = false))
+            .applySnapshotReloadFailure("device database load failed", suppressErrorBanner = false)
+        assertEquals("device database load failed", ordinary.bannerMessage)
+        assertTrue(ordinary.bannerIsError)
+
+        val suppressed = ConsoleUiState(account = AccountStateUi(loggedIn = false))
+            .applySnapshotReloadFailure("device database load failed", suppressErrorBanner = true)
+        assertEquals(null, suppressed.bannerMessage)
+        assertFalse(suppressed.bannerIsError)
+    }
+
     @Test
     fun `auth failure detection follows wrapped cause chain`() {
         assertTrue(isSessionAuthFailure(MobileException.AuthFailed("401")))

@@ -26,9 +26,10 @@ internal class RustAccountCoordinator(
     private val onAccountSessionChanged: () -> Unit = {},
     /** 登录切换或退出后立即重读「更多」只读列表，避免旧账号主控端残留。 */
     private val refreshMoreDevices: () -> Unit = {},
-    /** 可等待的完整快照刷新；401 过期时必须在写入提示前完成账号快照回读。 */
-    private val reloadSnapshotAwaitable: suspend (autoSelectFirstOnline: Boolean) -> Boolean = {
-        reloadSnapshot(it)
+    /** 可等待的完整快照刷新；仅主动登出/401 补载显式抑制错误横幅，普通刷新保留可读错误。 */
+    private val reloadSnapshotAwaitable: suspend (isUserInitiated: Boolean, suppressErrorBanner: Boolean) -> Boolean = {
+            isUserInitiated, _ ->
+        reloadSnapshot(isUserInitiated)
         true
     },
 ) {
@@ -39,7 +40,7 @@ internal class RustAccountCoordinator(
             runtime.accountSnapshot().toUiAccount(state.value.account)
         },
         onSessionInvalidated = onAccountSessionChanged,
-        reloadLocalDevices = { reloadSnapshotAwaitable(false) },
+        reloadLocalDevices = { reloadSnapshotAwaitable(false, true) },
     )
 
     /** 探测、登录、注册共用同一代次；任一新操作都使之前的异步结果失效。 */
@@ -215,7 +216,7 @@ internal class RustAccountCoordinator(
             if (applied) {
                 result.onSuccess {
                     refreshMoreDevices()
-                    reloadSnapshotAwaitable(true)
+                    reloadSnapshotAwaitable(true, false)
                     emitBanner("登录成功，已同步 ${it.syncedHostCount} 台受控电脑", false)
                 }
             }
@@ -351,7 +352,7 @@ internal class RustAccountCoordinator(
             if (applied) {
                 result.onSuccess {
                     refreshMoreDevices()
-                    reloadSnapshotAwaitable(true)
+                    reloadSnapshotAwaitable(true, false)
                     emitBanner("注册并登录成功", false)
                 }
             }
@@ -365,7 +366,7 @@ internal class RustAccountCoordinator(
         scope.launch {
             val result = runCatching { runtime.syncAccountDevices() }
             if (result.isSuccess) {
-                val refreshed = reloadSnapshotAwaitable(false)
+                val refreshed = reloadSnapshotAwaitable(false, false)
                 if (refreshed) {
                     emitBanner("服务端同步完成，已刷新最新电脑列表", false)
                 } else {
@@ -408,27 +409,48 @@ internal class RustAccountCoordinator(
 
     /** 退出登录，并按本地、远端解绑、令牌注销的真实结果分别提示，绝不假报远端已解绑。 */
     fun logoutAccount() {
+        val generation = accountOpGeneration.incrementAndGet()
         scope.launch {
             runCatching { runtime.logoutAccount() }
                 .onSuccess { result ->
+                    if (accountOpGeneration.get() != generation) return@onSuccess
+                    // 持久化清理失败不代表内存会话仍有效；独立读取内核快照，失败时也安全按未确认处理。
+                    val latestAccount = runCatching { runtime.accountSnapshot() }.getOrNull()
                     onAccountSessionChanged()
-                    if (result.localCleared) {
-                        // 本地会话已确认退出：先同步清空旧账号投影，再允许任何异步补载，失败也不得恢复登录态。
-                        state.update { it.clearAccountSessionProjection() }
+                    if (result.localCleared || latestAccount?.signedIn != true) {
+                        state.update { current ->
+                            // 清理前再次核对操作代次，迟到的旧登出不得清掉已经切换的新账号。
+                            if (accountOpGeneration.get() == generation) {
+                                current.clearAccountSessionProjection()
+                            } else {
+                                current
+                            }
+                        }
                     }
                     refreshMoreDevices()
-                    runCatching { reloadSnapshotAwaitable(true) }
+                    runCatching { reloadSnapshotAwaitable(true, true) }
+                    if (accountOpGeneration.get() != generation) return@onSuccess
                     val (message, isError) = logoutFeedback(result)
+                    var applied = false
                     state.update { current ->
-                        current.copy(
-                            account = current.account.copy(
-                                errorMessage = if (isError) message else null,
-                            ),
-                        )
+                        applied = accountOpGeneration.get() == generation
+                        if (!applied) {
+                            current
+                        } else {
+                            current.copy(
+                                account = current.account.copy(
+                                    errorMessage = if (isError) message else null,
+                                ),
+                            )
+                        }
                     }
-                    emitBanner(message, isError)
+                    if (applied) emitBanner(message, isError)
                 }
-                .onFailure { emitBanner(readableError(it), true) }
+                .onFailure {
+                    if (accountOpGeneration.get() == generation) {
+                        emitBanner(readableError(it), true)
+                    }
+                }
         }
     }
 

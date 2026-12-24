@@ -50,6 +50,7 @@ internal class GenerationStateGate(
     private val lock = Any()
     private var closed: Boolean = false
     private var generation: Long = 0L
+    private var terminalFailed: Boolean = false
 
     /** 仅用于快速短路；真正写入状态必须经 [updateIfLive] 在锁内原子复检。 */
     fun isLive(gen: Long): Boolean = synchronized(lock) { !closed && gen == generation }
@@ -76,6 +77,7 @@ internal class GenerationStateGate(
         generation += 1L
         val captured = onLocked()
         mutableState.update(resetTransform)
+        terminalFailed = false
         generation to captured
     }
 
@@ -96,6 +98,7 @@ internal class GenerationStateGate(
     fun updateLocal(transform: (RemoteSessionUiState) -> RemoteSessionUiState) {
         synchronized(lock) {
             mutableState.update(transform)
+            if (mutableState.value.phase == SessionLifecyclePhase.FAILED) terminalFailed = true
         }
     }
 
@@ -108,6 +111,17 @@ internal class GenerationStateGate(
         transform: (RemoteSessionUiState) -> RemoteSessionUiState,
     ): Boolean = commitIfLiveAndRun(gen = gen, transform = transform, onCommittedLocked = {})
 
+    /** 完整快照专用入口：当前代次进入 FAILED 后拒绝任何迟到的完整快照覆盖，局部状态更新不受影响。 */
+    fun updateSnapshotIfLive(
+        gen: Long,
+        transform: (RemoteSessionUiState) -> RemoteSessionUiState,
+    ): Boolean = commitIfLiveAndRun(
+        gen = gen,
+        transform = transform,
+        onCommittedLocked = {},
+        isSnapshot = true,
+    )
+
     /**
      * 在同一临界区内原子核验 `gen` 存活、提交状态并执行纯内存绑定动作 [onCommittedLocked]
      * （例如安装 `surfaceSlot` 会话句柄与监听器句柄引用），消除状态已提交但句柄被旧代次覆盖的窗口。
@@ -116,9 +130,11 @@ internal class GenerationStateGate(
         gen: Long,
         transform: (RemoteSessionUiState) -> RemoteSessionUiState,
         onCommittedLocked: () -> Unit,
+        isSnapshot: Boolean = false,
     ): Boolean = synchronized(lock) {
-        if (closed || gen != generation) return false
+        if (closed || gen != generation || (isSnapshot && terminalFailed)) return false
         mutableState.update(transform)
+        if (mutableState.value.phase == SessionLifecyclePhase.FAILED) terminalFailed = true
         onCommittedLocked()
         true
     }
@@ -227,8 +243,8 @@ internal class RustSessionControllerAdapter(
                     }
                     val fresh = runCatching { session.snapshot() }.getOrNull()
                     val msg = readableError(err)
-                    // 原子校验代次并提交，避免 snapshot() 返回后与换代/关闭并发交错污染新代次。
-                    if (!stateGate.updateIfLive(gen) { cur ->
+                    // 完整快照还需通过终态守卫，避免控制失败回读覆盖已经进入 FAILED 的同代次状态。
+                    if (!stateGate.updateSnapshotIfLive(gen) { cur ->
                             fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
                         }
                     ) {
@@ -340,6 +356,7 @@ internal class RustSessionControllerAdapter(
                             listener.sessionRef.set(session)
                         }
                     },
+                    isSnapshot = true,
                 )
                 if (listener.isRetired()) {
                     // 临界区后再次检查：已安装则按实例身份摘除，未安装则直接回收，二者仅执行一次。
@@ -436,8 +453,11 @@ internal class RustSessionControllerAdapter(
         if (firstTerminal) {
             val current = stateGate.stateIfLive(gen)
             current?.errorMessage?.let { onConnectionFailure(IllegalStateException(it)) }
-            timerJob?.cancel()
-            elevation.reset()
+            // 定时器与提权清理必须在同一代次锁内确认，迟到的旧终态不得清理新连接。
+            stateGate.runIfLiveLocked(gen) {
+                timerJob?.cancel()
+                elevation.reset()
+            }
         }
         val sessionToRetire = failedSession
         if (sessionToRetire != null && listener.markSessionCleanup(sessionToRetire)) {
@@ -603,7 +623,7 @@ internal class RustSessionControllerAdapter(
                     }
                     val fresh = runCatching { session.snapshot() }.getOrNull()
                     val msg = readableError(err)
-                    if (!stateGate.updateIfLive(gen) { cur ->
+                    if (!stateGate.updateSnapshotIfLive(gen) { cur ->
                             fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
                         }
                     ) {
@@ -705,7 +725,7 @@ internal class RustSessionControllerAdapter(
         scope.launch {
             runCatching { existing.reconnect() }
                 .onSuccess { snap ->
-                    if (!stateGate.updateIfLive(gen) { snap.mergeIntoUiState(it) }) {
+                    if (!stateGate.updateSnapshotIfLive(gen) { snap.mergeIntoUiState(it) }) {
                         onStaleResultDropped()
                         return@onSuccess
                     }
@@ -788,7 +808,7 @@ internal class RustSessionControllerAdapter(
 
         override fun onSessionSnapshotChanged(snapshot: MobileSessionSnapshot) {
             if (retired.get()) return
-            if (!stateGate.updateIfLive(gen) { snapshot.mergeIntoUiState(it) }) {
+            if (!stateGate.updateSnapshotIfLive(gen) { snapshot.mergeIntoUiState(it) }) {
                 onStaleResultDropped()
                 return
             }
@@ -895,7 +915,7 @@ internal class RustSessionControllerAdapter(
                 }
                 val fresh = runCatching { session.snapshot() }.getOrNull()
                 val msg = readableError(err)
-                if (!stateGate.updateIfLive(gen) { cur ->
+                if (!stateGate.updateSnapshotIfLive(gen) { cur ->
                         fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
                     }
                 ) {

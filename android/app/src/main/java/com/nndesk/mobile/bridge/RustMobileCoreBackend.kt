@@ -119,8 +119,11 @@ class RustMobileCoreBackend(
             emitBanner = ::emitBanner,
             onAccountSessionChanged = ::invalidateSnapshotReaders,
             refreshMoreDevices = ::refreshMoreDevicesNow,
-            reloadSnapshotAwaitable = { autoSelect ->
-                reloadSnapshotNow(autoSelectFirstOnline = autoSelect)
+            reloadSnapshotAwaitable = { autoSelect, suppressErrorBanner ->
+                reloadSnapshotNow(
+                    autoSelectFirstOnline = autoSelect,
+                    suppressErrorBanner = suppressErrorBanner,
+                )
             },
         )
         // 本机手机条目不依赖账号或远端主机，初始化后立即入列。
@@ -579,6 +582,7 @@ class RustMobileCoreBackend(
     private suspend fun reloadSnapshotNow(
         autoSelectFirstOnline: Boolean,
         silentFailure: Boolean = false,
+        suppressErrorBanner: Boolean = false,
     ): Boolean {
         // 必须在首次挂起前捕获代次并领取请求序号；账号切换或 401 会同时使二者失效。
         val startEpoch = snapshotEpoch.get()
@@ -644,16 +648,10 @@ class RustMobileCoreBackend(
             } else {
                 Log.e("NnDeskCore", "reloadSnapshotNow failed", err)
                 _state.update { current ->
-                    if (!current.account.loggedIn) {
-                        // 主动登出/401 已同步清理账号投影；补载失败只返回 false，不得重建登录态或覆盖最终反馈。
-                        current.copy(refreshingDevices = false)
-                    } else {
-                        current.copy(
-                            refreshingDevices = false,
-                            bannerMessage = "同步本地设备与账号状态失败：${readableError(err)}",
-                            bannerIsError = true,
-                        )
-                    }
+                    current.applySnapshotReloadFailure(
+                        message = "同步本地设备与账号状态失败：${readableError(err)}",
+                        suppressErrorBanner = suppressErrorBanner,
+                    )
                 }
             }
         }.getOrDefault(false)

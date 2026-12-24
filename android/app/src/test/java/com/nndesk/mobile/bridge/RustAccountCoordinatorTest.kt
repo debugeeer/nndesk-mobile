@@ -185,7 +185,7 @@ class RustAccountCoordinatorTest {
             reloadSnapshot = {},
             emitBanner = { message, isError -> lastBanner = message to isError },
             refreshMoreDevices = {},
-            reloadSnapshotAwaitable = {
+            reloadSnapshotAwaitable = { _, _ ->
                 reloadCount += 1
                 true
             },
@@ -230,7 +230,7 @@ class RustAccountCoordinatorTest {
             state = state,
             reloadSnapshot = {},
             emitBanner = { message, isError -> lastBanner = message to isError },
-            reloadSnapshotAwaitable = { false },
+            reloadSnapshotAwaitable = { _, _ -> false },
         )
         try {
             coordinator.syncAccountDevices()
@@ -279,7 +279,7 @@ class RustAccountCoordinatorTest {
             reloadSnapshot = {},
             emitBanner = { message, isError -> lastBanner = message to isError },
             onAccountSessionChanged = { invalidated += 1 },
-            reloadSnapshotAwaitable = { true },
+            reloadSnapshotAwaitable = { _, _ -> true },
         )
         try {
             coordinator.logoutAccount()
@@ -335,7 +335,7 @@ class RustAccountCoordinatorTest {
             state = state,
             reloadSnapshot = {},
             emitBanner = { message, isError -> lastBanner = message to isError },
-            reloadSnapshotAwaitable = {
+            reloadSnapshotAwaitable = { _, _ ->
                 reloadStarted.complete(Unit)
                 releaseReload.await()
                 true
@@ -436,7 +436,7 @@ class RustAccountCoordinatorTest {
             state = state,
             reloadSnapshot = {},
             emitBanner = { message, isError -> lastBanner = message to isError },
-            reloadSnapshotAwaitable = {
+            reloadSnapshotAwaitable = { _, _ ->
                 throw IllegalStateException("device database load failed")
             },
         )
