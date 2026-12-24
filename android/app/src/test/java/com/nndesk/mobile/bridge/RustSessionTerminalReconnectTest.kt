@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -306,6 +307,71 @@ class RustSessionTerminalReconnectTest {
             adapter.reconnect()
             waitUntil { sessions.size == 2 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
             assertEquals(952L, adapter.activeNativeHandleOrNull())
+        } finally {
+            adapter.disconnect()
+        }
+    }
+
+    /** 模拟回调入参已捕获 null、但会话随后安装完成，验证锁内重新解析并只回收一次。 */
+    @Test
+    fun `null failure candidate still retires installed session exactly once`() {
+        val sessions = CopyOnWriteArrayList<FakeCoreSession>()
+        val listeners = CopyOnWriteArrayList<MobileSessionListener>()
+        val adapter = RustSessionControllerAdapter(
+            runtime = null,
+            connectRequest = sampleConnectRequest(),
+            initialDisplayName = "Work-PC",
+            initialDeviceId = "dev-null-candidate",
+            defaultLandscape = true,
+            clipboardBridge = null,
+            onForegroundStateChanged = { _, _, _ -> },
+            onSessionClosed = {},
+            connectSessionFn = { _, listener ->
+                listeners += listener
+                FakeCoreSession(handle = 970L).apply {
+                    sessionListener = listener
+                    sessions += this
+                }
+            },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
+            detachVideoSurfaceFn = { _, _ -> },
+            audioPump = SessionAudioPump(
+                pullPlaybackPcm16 = { _, _, _ -> 0 },
+                pushMicPcm16 = { _, _, _ -> false },
+                hardware = NoOpHardware,
+            ),
+        )
+
+        try {
+            waitUntil { sessions.size == 1 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            val stateField = RustSessionControllerAdapter::class.java.getDeclaredField("_state")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val mutableState = stateField.get(adapter) as MutableStateFlow<RemoteSessionUiState>
+            mutableState.update {
+                it.copy(
+                    phase = SessionLifecyclePhase.FAILED,
+                    errorMessage = "installed terminal failure",
+                )
+            }
+            val terminalMethod = RustSessionControllerAdapter::class.java.declaredMethods.single {
+                it.name == "onTerminalFailure"
+            }
+            terminalMethod.isAccessible = true
+
+            // failedSession=null 模拟监听器在安装前求值；实际清理时 sessionRef 已安装。
+            terminalMethod.invoke(adapter, 1L, null, listeners[0])
+            waitUntil {
+                sessions[0].closedCount.get() == 1 &&
+                    sessions[0].disconnectReasons.contains("terminal_failed")
+            }
+            terminalMethod.invoke(adapter, 1L, null, listeners[0])
+
+            assertEquals(1, sessions[0].disconnectReasons.count { it == "terminal_failed" })
+            assertEquals(1, sessions[0].closedCount.get())
+            assertNull(adapter.activeNativeHandleOrNull())
+            assertEquals(SessionLifecyclePhase.FAILED, adapter.state.value.phase)
+            assertEquals("installed terminal failure", adapter.state.value.errorMessage)
         } finally {
             adapter.disconnect()
         }

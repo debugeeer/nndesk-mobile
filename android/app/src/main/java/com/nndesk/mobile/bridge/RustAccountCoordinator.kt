@@ -6,7 +6,6 @@ import com.nndesk.mobile.bridge.RustCoreMappers.toUiAccount
 import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobileException
 import com.nndesk.mobile.core.MobileLogoutResult
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,8 +45,10 @@ internal class RustAccountCoordinator(
 
     /** 探测、登录、注册共用同一代次；任一新操作都使之前的异步结果失效。 */
     private val accountOpGeneration = AtomicLong(0L)
-    /** 主动登出单飞标记；重复点击不得递增代次并吞掉首次远端撤销结果。 */
-    private val logoutInFlight = AtomicBoolean(false)
+    /** 登出所有权令牌；只有当前 owner 能释放，旧完成回调不能误释新请求。 */
+    private val logoutOwner = AtomicLong(0L)
+    /** 独立递增的请求令牌，避免被拒绝的重复点击递增账号代次。 */
+    private val logoutRequestSequence = AtomicLong(0L)
     @Volatile
     private var serverDraftUrl: String = ""
 
@@ -412,61 +413,58 @@ internal class RustAccountCoordinator(
 
     /** 退出登录，并按本地、远端解绑、令牌注销的真实结果分别提示，绝不假报远端已解绑。 */
     fun logoutAccount() {
-        if (!logoutInFlight.compareAndSet(false, true)) return
+        val owner = logoutRequestSequence.incrementAndGet()
+        if (!logoutOwner.compareAndSet(0L, owner)) return
         val generation = accountOpGeneration.incrementAndGet()
         try {
             scope.launch {
-                try {
-                    runCatching { runtime.logoutAccount() }
-                        .onSuccess { result ->
-                            if (accountOpGeneration.get() != generation) return@onSuccess
-                            // 持久化清理失败不代表内存会话仍有效；独立读取内核快照，失败时也安全按未确认处理。
-                            val latestAccount = runCatching { runtime.accountSnapshot() }.getOrNull()
-                            onAccountSessionChanged()
-                            if (result.localCleared || latestAccount?.signedIn != true) {
-                                state.update { current ->
-                                    // 清理前再次核对操作代次，迟到的旧登出不得清掉已经切换的新账号。
-                                    if (accountOpGeneration.get() == generation) {
-                                        current.clearAccountSessionProjection()
-                                    } else {
-                                        current
-                                    }
-                                }
-                            }
-                            refreshMoreDevices()
-                            runCatching { reloadSnapshotAwaitable(true, true) }
-                            if (accountOpGeneration.get() != generation) return@onSuccess
-                            val (message, isError) = logoutFeedback(result)
-                            var applied = false
+                runCatching { runtime.logoutAccount() }
+                    .onSuccess { result ->
+                        if (accountOpGeneration.get() != generation) return@onSuccess
+                        // 持久化清理失败不代表内存会话仍有效；独立读取内核快照，失败时也安全按未确认处理。
+                        val latestAccount = runCatching { runtime.accountSnapshot() }.getOrNull()
+                        onAccountSessionChanged()
+                        if (result.localCleared || latestAccount?.signedIn != true) {
                             state.update { current ->
-                                applied = accountOpGeneration.get() == generation
-                                if (!applied) {
-                                    current
+                                // 清理前再次核对操作代次，迟到的旧登出不得清掉已经切换的新账号。
+                                if (accountOpGeneration.get() == generation) {
+                                    current.clearAccountSessionProjection()
                                 } else {
-                                    current.copy(
-                                        account = current.account.copy(
-                                            errorMessage = if (isError) message else null,
-                                        ),
-                                    )
+                                    current
                                 }
                             }
-                            if (applied) emitBanner(message, isError)
                         }
-                        .onFailure {
-                            if (accountOpGeneration.get() == generation) {
-                                emitBanner(readableError(it), true)
+                        refreshMoreDevices()
+                        runCatching { reloadSnapshotAwaitable(true, true) }
+                        if (accountOpGeneration.get() != generation) return@onSuccess
+                        val (message, isError) = logoutFeedback(result)
+                        var applied = false
+                        state.update { current ->
+                            applied = accountOpGeneration.get() == generation
+                            if (!applied) {
+                                current
+                            } else {
+                                current.copy(
+                                    account = current.account.copy(
+                                        errorMessage = if (isError) message else null,
+                                    ),
+                                )
                             }
                         }
-                } finally {
-                    logoutInFlight.set(false)
-                }
+                        if (applied) emitBanner(message, isError)
+                    }
+                    .onFailure {
+                        if (accountOpGeneration.get() == generation) {
+                            emitBanner(readableError(it), true)
+                        }
+                    }
             }.invokeOnCompletion {
-                // 即使协程尚未开始就被取消，完成回调也会释放单飞标记。
-                logoutInFlight.set(false)
+                // 只由当前 owner 释放；旧请求的迟到回调无法清空新请求的锁。
+                logoutOwner.compareAndSet(owner, 0L)
             }
         } catch (error: Throwable) {
-            // launch 本身失败时没有协程完成回调，必须同步回滚，允许后续重试。
-            logoutInFlight.set(false)
+            // launch 本身失败时没有完成回调，按同一 owner 回滚，允许后续重试。
+            logoutOwner.compareAndSet(owner, 0L)
             throw error
         }
     }

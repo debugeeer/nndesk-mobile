@@ -16,6 +16,7 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -256,6 +257,85 @@ class RustAccountLogoutRegressionTest {
             assertTrue(message.contains("DELETE 500"))
         } finally {
             releaseFirst.complete(Unit)
+            scope.cancel()
+        }
+    }
+
+    /** 完成回调只释放一次；旧 owner 的迟到释放不得清空下一个请求的 owner。 */
+    @Test
+    fun `logout owner release is single and stale owner cannot clear next request`() = runBlocking {
+        val runtime = mock(MobileCoreRuntime::class.java)
+        val calls = AtomicInteger(0)
+        val firstStarted = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val releaseSecond = CompletableDeferred<Unit>()
+        doAnswer {
+            when (calls.incrementAndGet()) {
+                1 -> {
+                    firstStarted.complete(Unit)
+                    runBlocking { releaseFirst.await() }
+                }
+                2 -> {
+                    secondStarted.complete(Unit)
+                    runBlocking { releaseSecond.await() }
+                }
+            }
+            logoutResult(localCleared = true)
+        }.`when`(runtime).logoutAccount()
+        `when`(runtime.accountSnapshot()).thenReturn(
+            accountSnapshot(signedIn = false, username = "", url = "https://account-a.example.com"),
+        )
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://account-a.example.com",
+                    username = "alice",
+                ),
+            ),
+        )
+        val banners = mutableListOf<Pair<String, Boolean>>()
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val coordinator = RustAccountCoordinator(
+            runtime = runtime,
+            scope = scope,
+            state = state,
+            reloadSnapshot = {},
+            emitBanner = { message, isError -> banners += message to isError },
+            reloadSnapshotAwaitable = { _, _ -> true },
+        )
+        val ownerField = RustAccountCoordinator::class.java.getDeclaredField("logoutOwner")
+        ownerField.isAccessible = true
+        val owner = ownerField.get(coordinator) as AtomicLong
+        try {
+            coordinator.logoutAccount()
+            firstStarted.await()
+            val firstOwner = owner.get()
+            assertTrue(firstOwner > 0L)
+            releaseFirst.complete(Unit)
+            job.children.toList().joinAll()
+            assertEquals(0L, owner.get())
+
+            coordinator.logoutAccount()
+            secondStarted.await()
+            val secondOwner = owner.get()
+            assertTrue(secondOwner > 0L)
+            assertTrue(firstOwner != secondOwner)
+
+            // 模拟首次请求的迟到完成回调，新 owner 必须保持不变。
+            assertFalse(owner.compareAndSet(firstOwner, 0L))
+            assertEquals(secondOwner, owner.get())
+            releaseSecond.complete(Unit)
+            job.children.toList().joinAll()
+
+            assertEquals(0L, owner.get())
+            assertEquals(2, calls.get())
+            assertEquals(2, banners.size)
+        } finally {
+            releaseFirst.complete(Unit)
+            releaseSecond.complete(Unit)
             scope.cancel()
         }
     }

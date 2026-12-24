@@ -327,7 +327,9 @@ internal class RustSessionControllerAdapter(
         }
 
         val newJob = scope.launch {
-            val listener = GenerationListener(gen).also { listenerRegistry.set(it) }
+            val listener = GenerationListener(gen)
+            // 注册也受代次闸门约束，迟到的旧协程或已关闭适配器不得覆盖当前监听器。
+            stateGate.runIfLiveLocked(gen) { listenerRegistry.set(listener) }
             runCatching {
                 connectSessionFn(request, listener)
             }.onSuccess { session ->
@@ -489,33 +491,38 @@ internal class RustSessionControllerAdapter(
                 elevation.reset()
             }
         }
-        val sessionToRetire = failedSession
-        if (sessionToRetire != null && terminalListener.markSessionCleanup(sessionToRetire)) {
-            var detached: DetachedSession? = null
-            var wasInstalled = false
-            stateGate.runLocked {
-                wasInstalled = terminalListener.sessionRef.get() === sessionToRetire
-                detached = surfaceSlot.takeSessionIfSameWithAttachment(sessionToRetire)
-                terminalListener.sessionRef.compareAndSet(sessionToRetire, null)
+        var sessionToRetire: MobileRemoteSessionInterface? = null
+        var detached: DetachedSession? = null
+        var wasInstalled = false
+        stateGate.runLocked {
+            // 必须在锁内重新解析实际句柄：回调入参求值时的 null 不代表安装完成后的真实状态。
+            val candidate = failedSession ?: terminalListener.sessionRef.get()
+            if (candidate != null && terminalListener.markSessionCleanup(candidate)) {
+                sessionToRetire = candidate
+                wasInstalled = terminalListener.sessionRef.get() === candidate
+                detached = surfaceSlot.takeSessionIfSameWithAttachment(candidate)
+                terminalListener.sessionRef.compareAndSet(candidate, null)
             }
-            val retiredDetached = detached
-            if (retiredDetached != null) {
-                retireSession(
-                    session = retiredDetached.session,
-                    reason = "terminal_failed",
-                    ownerGen = retiredDetached.sessionGeneration,
-                    attachedHandle = retiredDetached.attachedHandle,
-                    attachedGeneration = retiredDetached.attachedGeneration,
-                )
-            } else if (!wasInstalled) {
-                // connect 返回前的 FAILED 尚未安装；直接回收，且不触碰音频/Surface。
-                retireSession(
-                    session = sessionToRetire,
-                    reason = "terminal_failed",
-                    ownerGen = gen,
-                    shutdownMedia = false,
-                )
-            }
+        }
+        val retiredDetached = detached
+        val candidateToRetire = sessionToRetire
+        if (retiredDetached != null) {
+            // JNI 与音视频硬件回收一律放到状态锁外，避免长时间持锁和重入死锁。
+            retireSession(
+                session = retiredDetached.session,
+                reason = "terminal_failed",
+                ownerGen = retiredDetached.sessionGeneration,
+                attachedHandle = retiredDetached.attachedHandle,
+                attachedGeneration = retiredDetached.attachedGeneration,
+            )
+        } else if (candidateToRetire != null && !wasInstalled) {
+            // connect 返回前的 FAILED 尚未安装；直接回收，且不触碰音频/Surface。
+            retireSession(
+                session = candidateToRetire,
+                reason = "terminal_failed",
+                ownerGen = gen,
+                shutdownMedia = false,
+            )
         }
         if (firstTerminal && stateGate.isLive(gen)) {
             onForegroundStateChanged(false, null, false)
