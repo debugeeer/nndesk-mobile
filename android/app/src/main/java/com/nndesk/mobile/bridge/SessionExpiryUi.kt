@@ -56,6 +56,20 @@ internal fun ConsoleUiState.applySessionExpiredNotice(): ConsoleUiState {
 }
 
 /**
+ * 仅在账号会话代次未变化时提交快照；旧读取在登录/退出跨挂起后必须原样丢弃。
+ * 设计原因：把代次检查和状态拷贝放在同一个 `StateFlow.update` 原子重试块中，
+ * 避免旧账号的 signed-out 快照覆盖新账号的设备与登录态。
+ */
+internal fun ConsoleUiState.commitSnapshotIfEpochCurrent(
+    startEpoch: Long,
+    currentEpoch: Long,
+    commit: ConsoleUiState.() -> ConsoleUiState,
+): ConsoleUiState {
+    if (startEpoch != currentEpoch) return this
+    return commit()
+}
+
+/**
  * 在刷新权威快照后仅当账号仍未登录时写入过期态；
  * 设计原因：401 处理可能跨挂起等待，期间用户可能已登录新账号，不能被旧会话的过期回调覆盖。
  * 返回是否真正应用了过期态。

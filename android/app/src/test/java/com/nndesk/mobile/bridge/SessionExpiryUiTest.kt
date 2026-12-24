@@ -294,6 +294,51 @@ class SessionExpiryUiTest {
     }
 
     @Test
+    fun `stale signed out snapshot is discarded after account B login advances epoch`() {
+        val hostB = DeviceCardUi(
+            deviceId = "host-b",
+            endpointId = "ep-host-b",
+            name = "Account B 主机",
+            discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+        )
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                devices = listOf(hostB),
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://account-b.example.com",
+                    username = "account-b",
+                ),
+            ),
+        )
+
+        // Account A 在 epoch 1 读到 signed-out 快照；Account B 登录后 epoch 增至 2。
+        state.update { current ->
+            current.commitSnapshotIfEpochCurrent(startEpoch = 1L, currentEpoch = 2L) {
+                copy(
+                    devices = emptyList(),
+                    moreDevices = emptyList(),
+                    account = AccountStateUi(),
+                )
+            }
+        }
+
+        val after = state.value
+        assertTrue("Account B must remain signed in", after.account.loggedIn)
+        assertEquals("account-b", after.account.username)
+        assertEquals(listOf(hostB), after.devices)
+
+        // 代次未变化的新快照仍可正常提交，避免保护逻辑误丢所有刷新。
+        state.update { current ->
+            current.commitSnapshotIfEpochCurrent(startEpoch = 2L, currentEpoch = 2L) {
+                copy(localDeviceName = "fresh-snapshot")
+            }
+        }
+        assertEquals("fresh-snapshot", state.value.localDeviceName)
+        assertEquals(listOf(hostB), state.value.devices)
+    }
+
+    @Test
     fun `auth failure detection follows wrapped cause chain`() {
         assertTrue(isSessionAuthFailure(MobileException.AuthFailed("401")))
         assertTrue(isSessionAuthFailure(IllegalStateException("wrapper", MobileException.AuthFailed("401"))))

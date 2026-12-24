@@ -21,6 +21,8 @@ internal class RustAccountCoordinator(
     private val state: MutableStateFlow<ConsoleUiState>,
     private val reloadSnapshot: (autoSelectFirstOnline: Boolean) -> Unit,
     private val emitBanner: (message: String, isError: Boolean) -> Unit,
+    /** 内核成功切换账号会话后、发布 UI 快照前调用，用于使进行中的旧快照失效。 */
+    private val onAccountSessionChanged: () -> Unit = {},
     /** 登录切换或退出后立即重读「更多」只读列表，避免旧账号主控端残留。 */
     private val refreshMoreDevices: () -> Unit = {},
     /** 可等待的完整快照刷新；401 过期时必须在写入提示前完成账号快照回读。 */
@@ -170,6 +172,7 @@ internal class RustAccountCoordinator(
         }
         scope.launch {
             val result = runCatching { runtime.loginAccount(cleanUrl, username.trim(), password) }
+            result.onSuccess { onAccountSessionChanged() }
             var applied = false
             state.update { current ->
                 if (accountOpGeneration.get() != generation ||
@@ -287,6 +290,7 @@ internal class RustAccountCoordinator(
             val result = runCatching {
                 runtime.registerAccount(cleanUrl, username.trim(), password, requestInvite)
             }
+            result.onSuccess { onAccountSessionChanged() }
             var applied = false
             state.update { current ->
                 if (accountOpGeneration.get() != generation ||
@@ -372,6 +376,7 @@ internal class RustAccountCoordinator(
         scope.launch {
             runCatching { runtime.logoutAccount() }
                 .onSuccess {
+                    onAccountSessionChanged()
                     refreshMoreDevices()
                     reloadSnapshotAwaitable(true)
                     emitBanner("已退出登录并从服务端解绑本机免密信任", false)

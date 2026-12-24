@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +58,9 @@ class RustMobileCoreBackend(
 
     /** 前台心跳同步单次并发闸门，避免恢复回调与 30s 定时器叠加请求。 */
     private val heartbeatSyncInFlight = AtomicBoolean(false)
+
+    /** 账号会话切换代次；登录、注册、退出成功后递增，使跨挂起的旧快照失效。 */
+    private val snapshotEpoch = AtomicLong(0L)
 
     /** 首次启动默认名称仅用于内核初始配置与空白兜底，不参与后续偏好保存覆盖。 */
     private val initialFallbackDeviceName =
@@ -103,6 +107,7 @@ class RustMobileCoreBackend(
             state = _state,
             reloadSnapshot = ::reloadSnapshotFromCore,
             emitBanner = ::emitBanner,
+            onAccountSessionChanged = { snapshotEpoch.incrementAndGet() },
             refreshMoreDevices = ::refreshMoreDevicesNow,
             reloadSnapshotAwaitable = { autoSelect ->
                 reloadSnapshotNow(autoSelectFirstOnline = autoSelect)
@@ -568,8 +573,10 @@ class RustMobileCoreBackend(
     private suspend fun reloadSnapshotNow(
         autoSelectFirstOnline: Boolean,
         silentFailure: Boolean = false,
-    ) {
-        runCatching {
+    ): Boolean {
+        // 必须在首次挂起前捕获代次；账号切换成功会递增该代次。
+        val startEpoch = snapshotEpoch.get()
+        return runCatching {
             val activeEp = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }?.endpointId
             // 协程内走 Tokio Reactor 异步快照，避免在宿主线程 block_on 阻塞 SQLite/LAN 发现。
             val snapshot = runtime.loadDeviceSnapshotAsync()
@@ -586,32 +593,39 @@ class RustMobileCoreBackend(
                 moreDevices.firstOrNull { it.isLocal }?.name.orEmpty()
             }
 
+            var committed = false
             _state.update { cur ->
-                val liveSession = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }
-                val nextExpanded = if (
-                    autoSelectFirstOnline ||
-                    cur.expandedDeviceId == null ||
-                    savedOrAccount.none { it.deviceId == cur.expandedDeviceId }
-                ) {
-                    savedOrAccount.firstOrNull { it.reachability == DeviceReachability.ONLINE }?.deviceId
-                        ?: savedOrAccount.firstOrNull()?.deviceId
-                } else {
-                    cur.expandedDeviceId
+                // update 可能因 CAS 重试而多次执行，每次都要重新核对代次并重置结果。
+                committed = false
+                cur.commitSnapshotIfEpochCurrent(startEpoch, snapshotEpoch.get()) {
+                    committed = true
+                    val liveSession = activeSession?.state?.value?.takeIf { it.hasLiveOwnership }
+                    val nextExpanded = if (
+                        autoSelectFirstOnline ||
+                        expandedDeviceId == null ||
+                        savedOrAccount.none { it.deviceId == expandedDeviceId }
+                    ) {
+                        savedOrAccount.firstOrNull { it.reachability == DeviceReachability.ONLINE }?.deviceId
+                            ?: savedOrAccount.firstOrNull()?.deviceId
+                    } else {
+                        expandedDeviceId
+                    }
+                    copy(
+                        localEndpointId = runtime.localEndpointId(),
+                        localDeviceName = authoritativeLocalName.ifEmpty { localDeviceName },
+                        devices = savedOrAccount,
+                        lanPeers = lanOnly,
+                        recentPeers = recents,
+                        moreDevices = moreDevices,
+                        expandedDeviceId = nextExpanded,
+                        activeSessionPeerName = liveSession?.peerName,
+                        activeSessionEndpointId = liveSession?.endpointId,
+                        refreshingDevices = false,
+                        account = acct.toUiAccount(account),
+                    )
                 }
-                cur.copy(
-                    localEndpointId = runtime.localEndpointId(),
-                    localDeviceName = authoritativeLocalName.ifEmpty { cur.localDeviceName },
-                    devices = savedOrAccount,
-                    lanPeers = lanOnly,
-                    recentPeers = recents,
-                    moreDevices = moreDevices,
-                    expandedDeviceId = nextExpanded,
-                    activeSessionPeerName = liveSession?.peerName,
-                    activeSessionEndpointId = liveSession?.endpointId,
-                    refreshingDevices = false,
-                    account = acct.toUiAccount(cur.account),
-                )
             }
+            committed
         }.onFailure { err ->
             if (silentFailure) {
                 Log.w("NnDeskCore", "silent reloadSnapshotNow failed: ${readableError(err)}")
@@ -625,7 +639,7 @@ class RustMobileCoreBackend(
                     )
                 }
             }
-        }
+        }.getOrDefault(false)
     }
 
     private fun emitBanner(message: String, isError: Boolean) {
