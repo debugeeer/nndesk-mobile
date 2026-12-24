@@ -161,7 +161,8 @@ class RustMobileCoreBackend(
             }
             if (syncError != null && isSessionAuthFailure(syncError)) {
                 reloadSnapshotNow(autoSelectFirstOnline = false, silentFailure = true)
-                _state.update { it.applySessionExpiredNotice() }
+                // 刷新期间可能已完成新账号登录，仅当权威快照仍未登录时才落过期态。
+                _state.applySessionExpiredNoticeIfSignedOut()
             } else {
                 reloadSnapshotNow(autoSelectFirstOnline = false)
             }

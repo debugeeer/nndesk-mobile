@@ -56,8 +56,27 @@ internal fun ConsoleUiState.applySessionExpiredNotice(): ConsoleUiState {
 }
 
 /**
- * 统一处理前台同步遇到 401 的 UI 收敛：先刷新内核账号/设备快照，再兜底清理并落盘提示。
- * 独立成类便于单测直接验证“刷新快照 → 清旧主机 → 账号态与提示”的调用顺序。
+ * 在刷新权威快照后仅当账号仍未登录时写入过期态；
+ * 设计原因：401 处理可能跨挂起等待，期间用户可能已登录新账号，不能被旧会话的过期回调覆盖。
+ * 返回是否真正应用了过期态。
+ */
+internal fun MutableStateFlow<ConsoleUiState>.applySessionExpiredNoticeIfSignedOut(): Boolean {
+    var applied = false
+    update { current ->
+        if (current.account.loggedIn) {
+            applied = false
+            current
+        } else {
+            applied = true
+            current.applySessionExpiredNotice()
+        }
+    }
+    return applied
+}
+
+/**
+ * 统一处理前台同步遇到 401 的 UI 收敛：先刷新内核账号/设备快照，再按权威登录态决定是否兜底清理。
+ * 独立成类便于单测直接验证“刷新快照 → 校验会话归属 → 清旧主机 → 账号态与提示”的调用顺序。
  */
 internal class AccountSessionExpiryHandler(
     private val state: MutableStateFlow<ConsoleUiState>,
@@ -66,8 +85,8 @@ internal class AccountSessionExpiryHandler(
     suspend fun handleSyncFailure(error: Throwable): Boolean {
         if (!isSessionAuthFailure(error)) return false
         runCatching { reloadSnapshot() }
-        state.update { it.applySessionExpiredNotice() }
-        return true
+        // 刷新后若已有新账号登录，旧 401 不得清掉新会话与设备列表。
+        return state.applySessionExpiredNoticeIfSignedOut()
     }
 }
 
@@ -81,8 +100,12 @@ internal suspend fun handleDeviceMutationFailure(
     emitBanner: (String, Boolean) -> Unit,
 ): DeviceMutationResultUi {
     if (isSessionAuthFailure(error)) {
-        handler.handleSyncFailure(error)
-        return DeviceMutationResultUi.Failure(SESSION_EXPIRED_NOTICE)
+        return if (handler.handleSyncFailure(error)) {
+            DeviceMutationResultUi.Failure(SESSION_EXPIRED_NOTICE)
+        } else {
+            // 已被新登录会话取代：只返回本次操作的失败信息，不展示过期横幅。
+            DeviceMutationResultUi.Failure(readableError(error))
+        }
     }
     val message = readableError(error)
     emitBanner(message, true)

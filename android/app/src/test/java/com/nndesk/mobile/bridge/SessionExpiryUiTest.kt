@@ -2,6 +2,9 @@
 package com.nndesk.mobile.bridge
 
 import com.nndesk.mobile.core.MobileException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
@@ -128,6 +131,10 @@ class SessionExpiryUiTest {
             ),
         )
         val handler = AccountSessionExpiryHandler(state) {
+            // 内核已判定会话失效，即使随后读快照失败，状态仍应是权威未登录。
+            state.update { current ->
+                current.copy(account = AccountStateUi(serverUrl = current.account.serverUrl))
+            }
             throw IllegalStateException("snapshot reload failed")
         }
 
@@ -217,6 +224,73 @@ class SessionExpiryUiTest {
             assertTrue(after.moreDevices.all { it.isLocal })
             assertEquals(null, after.expandedDeviceId)
         }
+    }
+
+    @Test
+    fun `stale 401 after reload suspends does not wipe newer signed in account`() = runBlocking {
+        val hostB = DeviceCardUi(
+            deviceId = "host-b",
+            endpointId = "ep-host-b",
+            name = "Account B 主机",
+            discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+        )
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                devices = listOf(
+                    DeviceCardUi(
+                        deviceId = "host-a",
+                        endpointId = "ep-host-a",
+                        name = "Account A 主机",
+                        discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+                    ),
+                ),
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://account-a.example.com",
+                    username = "account-a",
+                ),
+            ),
+        )
+        val reloadStarted = CompletableDeferred<Unit>()
+        val allowReloadFinish = CompletableDeferred<Unit>()
+        val handler = AccountSessionExpiryHandler(state) {
+            reloadStarted.complete(Unit)
+            allowReloadFinish.await()
+        }
+
+        val mutationJob = async(start = CoroutineStart.UNDISPATCHED) {
+            handleDeviceMutationFailure(
+                MobileException.AuthFailed("Account A 401"),
+                handler,
+            ) { _, _ -> }
+        }
+        reloadStarted.await()
+        // 旧 401 刷新挂起期间，用户成功登录 Account B。
+        state.update {
+            it.copy(
+                devices = listOf(hostB),
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://account-b.example.com",
+                    username = "account-b",
+                ),
+            )
+        }
+        allowReloadFinish.complete(Unit)
+
+        val result = mutationJob.await()
+        assertTrue(result is DeviceMutationResultUi.Failure)
+        assertFalse(
+            "stale 401 must not return expiry notice",
+            (result as DeviceMutationResultUi.Failure).message.contains("登录已过期"),
+        )
+        val after = state.value
+        assertTrue("Account B must remain signed in", after.account.loggedIn)
+        assertEquals("https://account-b.example.com", after.account.serverUrl)
+        assertEquals("account-b", after.account.username)
+        assertEquals(listOf("host-b"), after.devices.map { it.deviceId })
+        assertFalse(after.bannerMessage.orEmpty().contains("登录已过期"))
+        assertFalse(after.account.errorMessage.orEmpty().contains("登录已过期"))
     }
 
     @Test
