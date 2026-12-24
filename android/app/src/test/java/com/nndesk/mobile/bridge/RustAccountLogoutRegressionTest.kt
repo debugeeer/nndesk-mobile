@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -188,6 +189,73 @@ class RustAccountLogoutRegressionTest {
             assertTrue(banners.none { it.first.contains("已退出登录") })
         } finally {
             releaseLogout.complete(Unit)
+            scope.cancel()
+        }
+    }
+
+    /** 首次登出尚未返回时重复点击不得递增代次，Rust 只调用一次且保留首次远端失败警告。 */
+    @Test
+    fun `concurrent logout is single flight and preserves first remote failure`() = runBlocking {
+        val runtime = mock(MobileCoreRuntime::class.java)
+        val firstStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val calls = AtomicInteger(0)
+        doAnswer {
+            calls.incrementAndGet()
+            firstStarted.complete(Unit)
+            runBlocking { releaseFirst.await() }
+            MobileLogoutResult(
+                localCleared = true,
+                localError = null,
+                remoteUnbindAttempted = true,
+                remoteUnbindSucceeded = false,
+                remoteUnbindError = "DELETE 500",
+                tokenLogoutAttempted = true,
+                tokenLogoutSucceeded = true,
+                tokenLogoutError = null,
+            )
+        }.`when`(runtime).logoutAccount()
+        `when`(runtime.accountSnapshot()).thenReturn(
+            accountSnapshot(signedIn = false, username = "", url = "https://account-a.example.com"),
+        )
+        val state = MutableStateFlow(
+            ConsoleUiState(
+                account = AccountStateUi(
+                    loggedIn = true,
+                    serverUrl = "https://account-a.example.com",
+                    username = "alice",
+                ),
+            ),
+        )
+        var lastBanner: Pair<String, Boolean>? = null
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val coordinator = RustAccountCoordinator(
+            runtime = runtime,
+            scope = scope,
+            state = state,
+            reloadSnapshot = {},
+            emitBanner = { message, isError -> lastBanner = message to isError },
+            reloadSnapshotAwaitable = { _, _ -> true },
+        )
+        try {
+            coordinator.logoutAccount()
+            firstStarted.await()
+            coordinator.logoutAccount()
+            coordinator.logoutAccount()
+            assertEquals(1, calls.get())
+
+            releaseFirst.complete(Unit)
+            job.children.toList().joinAll()
+
+            assertEquals(1, calls.get())
+            assertFalse(state.value.account.loggedIn)
+            val message = lastBanner?.first.orEmpty()
+            assertEquals(true, lastBanner?.second)
+            assertTrue(message.contains("远端免密信任撤销尚未确认"))
+            assertTrue(message.contains("DELETE 500"))
+        } finally {
+            releaseFirst.complete(Unit)
             scope.cancel()
         }
     }

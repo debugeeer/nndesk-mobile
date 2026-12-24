@@ -250,6 +250,67 @@ class RustSessionTerminalReconnectTest {
         }
     }
 
+    /** 失败回读率先提交 FAILED 时立即回收，后续监听器 FAILED 不得重复回收，重连入口仍可用。 */
+    @Test
+    fun `failure readback committing failed retires session once and preserves retry`() {
+        val sessions = CopyOnWriteArrayList<FakeCoreSession>()
+        val listeners = CopyOnWriteArrayList<MobileSessionListener>()
+        val adapter = RustSessionControllerAdapter(
+            runtime = null,
+            connectRequest = sampleConnectRequest(),
+            initialDisplayName = "Work-PC",
+            initialDeviceId = "dev-readback-failed",
+            defaultLandscape = true,
+            clipboardBridge = null,
+            onForegroundStateChanged = { _, _, _ -> },
+            onSessionClosed = {},
+            connectSessionFn = { _, listener ->
+                listeners += listener
+                FakeCoreSession(handle = 950L + sessions.size + 1).apply {
+                    sessionListener = listener
+                    sessions += this
+                }
+            },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
+            detachVideoSurfaceFn = { _, _ -> },
+            audioPump = SessionAudioPump(
+                pullPlaybackPcm16 = { _, _, _ -> 0 },
+                pushMicPcm16 = { _, _, _ -> false },
+                hardware = NoOpHardware,
+            ),
+        )
+
+        try {
+            waitUntil { sessions.size == 1 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            val firstSession = sessions[0]
+            firstSession.failRetryVideo = true
+            firstSession.snapshotProvider = {
+                sampleSnapshot(MobileSessionPhase.FAILED, lastError = "retry terminal failure")
+            }
+
+            adapter.retryVideoCompatibility()
+            waitUntil {
+                firstSession.closedCount.get() == 1 &&
+                    firstSession.disconnectReasons.contains("terminal_failed")
+            }
+            listeners[0].onSessionSnapshotChanged(
+                sampleSnapshot(MobileSessionPhase.FAILED, lastError = "retry terminal failure"),
+            )
+
+            assertEquals(1, firstSession.disconnectReasons.count { it == "terminal_failed" })
+            assertEquals(1, firstSession.closedCount.get())
+            assertNull(adapter.activeNativeHandleOrNull())
+            assertEquals(SessionLifecyclePhase.FAILED, adapter.state.value.phase)
+            assertEquals("retry terminal failure", adapter.state.value.errorMessage)
+
+            adapter.reconnect()
+            waitUntil { sessions.size == 2 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            assertEquals(952L, adapter.activeNativeHandleOrNull())
+        } finally {
+            adapter.disconnect()
+        }
+    }
+
     /** 验证只读观看授权（`grantedFullControl=false`）与本地 `VIEW_ONLY` 严格拦截模式解锁与远端变更，且 FFI 失败回刷真实快照。 */
     @Test
     fun `enforces view only mutation gate and rolls back optimistic toggles on ffi failure`() {

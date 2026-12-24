@@ -16,6 +16,7 @@ import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobileCursorSnapshot
 import com.nndesk.mobile.core.MobileRemoteSessionInterface
 import com.nndesk.mobile.core.MobileSessionListener
+import com.nndesk.mobile.core.MobileSessionPhase
 import com.nndesk.mobile.core.MobileSessionSnapshot
 import com.nndesk.mobile.core.NnDeskNativeBridge
 import com.nndesk.mobile.service.ClipboardBridge
@@ -227,6 +228,7 @@ internal class RustSessionControllerAdapter(
         ),
     )
     private val stateGate = GenerationStateGate(_state)
+    private val listenerRegistry = AtomicReference<GenerationListener?>(null)
     override val state: StateFlow<RemoteSessionUiState> = _state.asStateFlow()
 
     private val elevation = SessionElevationCoordinator(scope, _state, stateGate::currentGeneration)
@@ -244,7 +246,7 @@ internal class RustSessionControllerAdapter(
                     val fresh = runCatching { session.snapshot() }.getOrNull()
                     val msg = readableError(err)
                     // 完整快照还需通过终态守卫，避免控制失败回读覆盖已经进入 FAILED 的同代次状态。
-                    if (!stateGate.updateSnapshotIfLive(gen) { cur ->
+                    if (!applySessionSnapshot(gen, session) { cur ->
                             fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
                         }
                     ) {
@@ -325,7 +327,7 @@ internal class RustSessionControllerAdapter(
         }
 
         val newJob = scope.launch {
-            val listener = GenerationListener(gen)
+            val listener = GenerationListener(gen).also { listenerRegistry.set(it) }
             runCatching {
                 connectSessionFn(request, listener)
             }.onSuccess { session ->
@@ -341,23 +343,23 @@ internal class RustSessionControllerAdapter(
                 }
                 val snap = session.snapshot()
                 // 安装与摘除共用 stateGate.lock；已终态或已退役时不得用晚到的成功快照覆盖 FAILED。
-                val committed = stateGate.commitIfLiveAndRun(
+                val committed = applySessionSnapshot(
                     gen = gen,
-                    transform = { current ->
-                        if (listener.isRetired() || current.phase == SessionLifecyclePhase.FAILED) {
-                            current
-                        } else {
-                            snap.mergeIntoUiState(current)
-                        }
-                    },
+                    session = session,
+                    listener = listener,
                     onCommittedLocked = {
                         if (!listener.isRetired()) {
                             surfaceSlot.setSession(session, gen)
                             listener.sessionRef.set(session)
                         }
                     },
-                    isSnapshot = true,
-                )
+                ) { current ->
+                    if (listener.isRetired() || current.phase == SessionLifecyclePhase.FAILED) {
+                        current
+                    } else {
+                        snap.mergeIntoUiState(current)
+                    }
+                }
                 if (listener.isRetired()) {
                     // 临界区后再次检查：已安装则按实例身份摘除，未安装则直接回收，二者仅执行一次。
                     onTerminalFailure(gen, session, listener)
@@ -439,6 +441,33 @@ internal class RustSessionControllerAdapter(
         }
     }
 
+    /** 按代次取得当前监听器；控制操作没有监听器参数时复用同一注册项，避免终态回收缺入口。 */
+    private fun listenerFor(gen: Long): GenerationListener? =
+        listenerRegistry.get()?.takeIf { it.generation == gen }
+
+    /**
+     * 统一完整快照提交入口：提交后若阶段为 FAILED 立即执行幂等终态回收，
+     * 避免控制失败回读先落终态、后续监听器又因终态守卫被拒而泄漏句柄。
+     */
+    private fun applySessionSnapshot(
+        gen: Long,
+        session: MobileRemoteSessionInterface?,
+        listener: GenerationListener? = null,
+        onCommittedLocked: () -> Unit = {},
+        transform: (RemoteSessionUiState) -> RemoteSessionUiState,
+    ): Boolean {
+        val committed = stateGate.commitIfLiveAndRun(
+            gen = gen,
+            transform = transform,
+            onCommittedLocked = onCommittedLocked,
+            isSnapshot = true,
+        )
+        if (committed && stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) {
+            onTerminalFailure(gen, session, listener)
+        }
+        return committed
+    }
+
     /**
      * 会话进入 `FAILED` 终态：仅当槽位仍持有 [failedSession] 时才原子摘除并销毁，
      * 防止校验通过后恰逢换代而误摘或误关新代次刚挂载的会话与前台服务。
@@ -446,10 +475,11 @@ internal class RustSessionControllerAdapter(
     private fun onTerminalFailure(
         gen: Long,
         failedSession: MobileRemoteSessionInterface?,
-        listener: GenerationListener,
+        listener: GenerationListener?,
     ) {
+        val terminalListener = listener ?: listenerFor(gen) ?: return
         // 监听器退役只控制回调和终态通知；句柄回理由下面的实例级标记独立完成，避免 early FAILED 泄漏。
-        val firstTerminal = listener.markRetired()
+        val firstTerminal = terminalListener.markRetired()
         if (firstTerminal) {
             val current = stateGate.stateIfLive(gen)
             current?.errorMessage?.let { onConnectionFailure(IllegalStateException(it)) }
@@ -460,13 +490,13 @@ internal class RustSessionControllerAdapter(
             }
         }
         val sessionToRetire = failedSession
-        if (sessionToRetire != null && listener.markSessionCleanup(sessionToRetire)) {
+        if (sessionToRetire != null && terminalListener.markSessionCleanup(sessionToRetire)) {
             var detached: DetachedSession? = null
             var wasInstalled = false
             stateGate.runLocked {
-                wasInstalled = listener.sessionRef.get() === sessionToRetire
+                wasInstalled = terminalListener.sessionRef.get() === sessionToRetire
                 detached = surfaceSlot.takeSessionIfSameWithAttachment(sessionToRetire)
-                listener.sessionRef.compareAndSet(sessionToRetire, null)
+                terminalListener.sessionRef.compareAndSet(sessionToRetire, null)
             }
             val retiredDetached = detached
             if (retiredDetached != null) {
@@ -623,7 +653,7 @@ internal class RustSessionControllerAdapter(
                     }
                     val fresh = runCatching { session.snapshot() }.getOrNull()
                     val msg = readableError(err)
-                    if (!stateGate.updateSnapshotIfLive(gen) { cur ->
+                    if (!applySessionSnapshot(gen, session) { cur ->
                             fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
                         }
                     ) {
@@ -725,7 +755,7 @@ internal class RustSessionControllerAdapter(
         scope.launch {
             runCatching { existing.reconnect() }
                 .onSuccess { snap ->
-                    if (!stateGate.updateSnapshotIfLive(gen) { snap.mergeIntoUiState(it) }) {
+                    if (!applySessionSnapshot(gen, existing) { snap.mergeIntoUiState(it) }) {
                         onStaleResultDropped()
                         return@onSuccess
                     }
@@ -768,6 +798,7 @@ internal class RustSessionControllerAdapter(
             closeTransform = { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) },
         )
         if (!closedNow) return
+        listenerRegistry.set(null)
         oldConnectJob?.cancel()
         timerJob?.cancel()
         controlQueue.close()
@@ -793,6 +824,7 @@ internal class RustSessionControllerAdapter(
      */
     private inner class GenerationListener(private val gen: Long) : MobileSessionListener {
         val sessionRef = AtomicReference<MobileRemoteSessionInterface?>(null)
+        val generation: Long get() = gen
         private val retired = AtomicBoolean(false)
         private val cleanupSession = AtomicReference<MobileRemoteSessionInterface?>(null)
 
@@ -808,15 +840,24 @@ internal class RustSessionControllerAdapter(
 
         override fun onSessionSnapshotChanged(snapshot: MobileSessionSnapshot) {
             if (retired.get()) return
-            if (!stateGate.updateSnapshotIfLive(gen) { snapshot.mergeIntoUiState(it) }) {
-                onStaleResultDropped()
+            val committed = applySessionSnapshot(gen, sessionRef.get(), this) {
+                snapshot.mergeIntoUiState(it)
+            }
+            if (!committed) {
+                val current = stateGate.stateIfLive(gen)
+                if (stateGate.isLive(gen) &&
+                    snapshot.phase == MobileSessionPhase.FAILED &&
+                    current?.phase == SessionLifecyclePhase.FAILED
+                ) {
+                    // 已有终态但尚未回收时补一次幂等清理；迟到的 STREAMING/CLOSED 仍继续拒绝。
+                    onTerminalFailure(gen, sessionRef.get(), this)
+                } else {
+                    onStaleResultDropped()
+                }
                 return
             }
             rememberConfirmedAuth(gen, snapshot)
-            if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) {
-                onTerminalFailure(gen, sessionRef.get(), this)
-                return
-            }
+            if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) return
             if (!stateGate.isLive(gen)) return
             val handle = sessionRef.get()?.let { runCatching { it.nativeHandle() }.getOrDefault(0L) } ?: 0L
             if (handle != 0L) syncAudioAndForegroundService(handle, gen)
@@ -915,7 +956,7 @@ internal class RustSessionControllerAdapter(
                 }
                 val fresh = runCatching { session.snapshot() }.getOrNull()
                 val msg = readableError(err)
-                if (!stateGate.updateSnapshotIfLive(gen) { cur ->
+                if (!applySessionSnapshot(gen, session) { cur ->
                         fresh?.mergeIntoUiState(cur, priorityBanner = msg) ?: cur.copy(bannerMessage = msg)
                     }
                 ) {
