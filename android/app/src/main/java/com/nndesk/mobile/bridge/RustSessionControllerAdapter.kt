@@ -267,7 +267,7 @@ internal class RustSessionControllerAdapter(
             onLocked = {
                 val previousJob = connectJob
                 connectJob = null
-                val previousSession = detachCurrentSession()
+                val previousSession = surfaceSlot.takeSessionWithAttachment()
                 lastConnectRequest = request
                 previousJob to previousSession
             },
@@ -295,7 +295,15 @@ internal class RustSessionControllerAdapter(
         val (previousJob, previousSession) = previous
         previousJob?.cancel()
         elevation.reset()
-        previousSession?.let { retireSession(it, "superseded_by_new_connect") }
+        previousSession?.let {
+            retireSession(
+                session = it.session,
+                reason = "superseded_by_new_connect",
+                ownerGen = it.sessionGeneration,
+                attachedHandle = it.attachedHandle,
+                attachedGeneration = it.attachedGeneration,
+            )
+        }
 
         val newJob = scope.launch {
             val listener = GenerationListener(gen)
@@ -303,7 +311,7 @@ internal class RustSessionControllerAdapter(
                 connectSessionFn(request, listener)
             }.onSuccess { session ->
                 if (!stateGate.isLive(gen)) {
-                    retireSession(session, "cancelled_during_handshake", shutdownMedia = false)
+                    retireSession(session, "cancelled_during_handshake", shutdownMedia = false, ownerGen = gen)
                     onStaleResultDropped()
                     return@onSuccess
                 }
@@ -313,12 +321,12 @@ internal class RustSessionControllerAdapter(
                     gen = gen,
                     transform = { snap.mergeIntoUiState(it) },
                     onCommittedLocked = {
-                        surfaceSlot.setSession(session)
+                        surfaceSlot.setSession(session, gen)
                         listener.sessionRef.set(session)
                     },
                 )
                 if (!committed) {
-                    retireSession(session, "superseded_during_snapshot", shutdownMedia = false)
+                    retireSession(session, "superseded_during_snapshot", shutdownMedia = false, ownerGen = gen)
                     onStaleResultDropped()
                     return@onSuccess
                 }
@@ -362,21 +370,29 @@ internal class RustSessionControllerAdapter(
             .onFailure { err -> stateGate.updateIfLive(gen) { it.copy(bannerMessage = "启动应用失败：${readableError(err)}") } }
     }
 
-    private fun detachCurrentSession(): MobileRemoteSessionInterface? = surfaceSlot.takeSession()
-
     /**
      * 回收一个不再使用的会话句柄：仅当该句柄曾挂载到当前音视频槽位（`shutdownMedia = true`）时
-     * 才同步停音频泵并解绑 Surface，避免被取代的未挂载握手误关新代次音视频；最后异步断开并 `close()`。
+     * 才按 `(handle, ownerGen)` 精准停音频；Surface 解绑严格要求 `attachedHandle != 0L && attachedGeneration > 0L`，
+     * 避免传 `0L` 触发 Rust 侧无条件解绑（`expected_generation = None`）误拆句柄复用后的新代次 Surface。
+     * `ownerGen` 无默认值，强制所有调用方显式传入该句柄真实所属代次（`>= 1L`）。
      */
     private fun retireSession(
         session: MobileRemoteSessionInterface,
         reason: String,
+        ownerGen: Long,
         shutdownMedia: Boolean = true,
+        attachedHandle: Long = 0L,
+        attachedGeneration: Long = 0L,
     ) {
         if (shutdownMedia) {
-            audioPump.shutdown()
-            val handle = runCatching { session.nativeHandle() }.getOrDefault(0L)
-            if (handle != 0L) runCatching { detachVideoSurfaceFn(handle, 0L) }
+            val handle = attachedHandle.takeIf { it != 0L }
+                ?: runCatching { session.nativeHandle() }.getOrDefault(0L)
+            if (handle != 0L) {
+                audioPump.shutdownForHandle(handle, maxGeneration = ownerGen)
+            }
+            if (attachedHandle != 0L && attachedGeneration > 0L) {
+                runCatching { detachVideoSurfaceFn(attachedHandle, attachedGeneration) }
+            }
         }
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { session.releaseAllModifiers() }
@@ -394,8 +410,15 @@ internal class RustSessionControllerAdapter(
         current.errorMessage?.let { onConnectionFailure(IllegalStateException(it)) }
         timerJob?.cancel()
         elevation.reset()
-        if (failedSession != null && surfaceSlot.takeSessionIfSame(failedSession)) {
-            retireSession(failedSession, "terminal_failed")
+        val detached = failedSession?.let { surfaceSlot.takeSessionIfSameWithAttachment(it) }
+        if (detached != null) {
+            retireSession(
+                session = detached.session,
+                reason = "terminal_failed",
+                ownerGen = detached.sessionGeneration,
+                attachedHandle = detached.attachedHandle,
+                attachedGeneration = detached.attachedGeneration,
+            )
         }
         if (stateGate.isLive(gen)) {
             onForegroundStateChanged(false, null, false)
@@ -665,15 +688,15 @@ internal class RustSessionControllerAdapter(
         }
     }
 
-    /** 原子关闭会话、递增代次、摘除旧任务与句柄并清空暂存原因，确保退出后不会再弹出延迟横幅或混入旧快照。 */
+    /** 原子关闭会话、递增代次、摘除旧任务与句柄并清空缓存 `Surface`，锁外同步停音频与按正代次解绑 Surface。 */
     override fun disconnect() {
         var oldConnectJob: Job? = null
-        var session: MobileRemoteSessionInterface? = null
+        var detached: DetachedSession? = null
         val closedNow = stateGate.close(
             onClosedLocked = {
                 oldConnectJob = connectJob
                 connectJob = null
-                session = detachCurrentSession()
+                detached = surfaceSlot.takeSessionWithAttachment(clearPending = true)
             },
             closeTransform = { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) },
         )
@@ -682,14 +705,17 @@ internal class RustSessionControllerAdapter(
         timerJob?.cancel()
         controlQueue.close()
         audioPump.shutdown()
-        detachSurface()
+        val captured = detached
+        if (captured != null && captured.attachedHandle != 0L && captured.attachedGeneration > 0L) {
+            runCatching { detachVideoSurfaceFn(captured.attachedHandle, captured.attachedGeneration) }
+        }
         onForegroundStateChanged(false, null, false)
         onSessionClosed(this)
 
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching { session?.releaseAllModifiers() }
-            runCatching { session?.disconnect("user_exit") }
-            runCatching { (session as? AutoCloseable)?.close() }
+            runCatching { captured?.session?.releaseAllModifiers() }
+            runCatching { captured?.session?.disconnect("user_exit") }
+            runCatching { (captured?.session as? AutoCloseable)?.close() }
             scope.cancel()
         }.also(SessionCloseFlush::track)
     }
@@ -760,12 +786,16 @@ internal class RustSessionControllerAdapter(
         }
     }
 
-    /** 按代次读取状态并联动音频泵与前台服务，禁止旧代次句柄覆盖新代次运行态。 */
+    /** 按代次读取状态并经 `(expectedGen, handle)` 原子更新音频泵与前台服务，禁止旧代次覆盖或误关新代次运行态。 */
     private fun syncAudioAndForegroundService(handle: Long, expectedGen: Long) {
         val cur = stateGate.stateIfLive(expectedGen) ?: return
         val isStreaming = cur.phase == SessionLifecyclePhase.STREAMING || cur.phase == SessionLifecyclePhase.RECONNECTING
-        audioPump.setPlaybackActive(handle, isStreaming && !cur.localAudioMuted)
-        audioPump.setMicCaptureActive(handle, isStreaming && cur.micPassthroughEnabled)
+        audioPump.updateForGeneration(
+            gen = expectedGen,
+            sessionHandle = handle,
+            playbackActive = isStreaming && !cur.localAudioMuted,
+            micActive = isStreaming && cur.micPassthroughEnabled,
+        )
         if (stateGate.isLive(expectedGen)) onForegroundStateChanged(isStreaming, cur.peerName, cur.micPassthroughEnabled)
     }
 

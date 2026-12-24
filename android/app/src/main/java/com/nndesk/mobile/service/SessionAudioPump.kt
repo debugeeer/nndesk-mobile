@@ -28,8 +28,8 @@ class SessionAudioPump(
     private val pushMicPcm16: (sessionHandle: Long, inMono: ShortArray, samples: Int) -> Boolean,
     private val hardware: AudioHardware = AndroidAudioHardware,
 ) {
-    /** 单条音频硬件线程的句柄绑定、运行标志与可跨线程释放的硬件引用。 */
-    private class Worker(val handle: Long) {
+    /** 单条音频硬件线程的句柄与代次归属、运行标志与可跨线程释放的硬件引用。 */
+    private class Worker(val handle: Long, val generation: Long) {
         val running = AtomicBoolean(true)
         @Volatile var thread: Thread? = null
         private val closeRequested = AtomicBoolean(false)
@@ -74,6 +74,8 @@ class SessionAudioPump(
     }
 
     private val lock = Any()
+    private var ownerGeneration: Long = 0L
+    private var retiredThroughGeneration: Long = 0L
     private var playback: Worker? = null
     private var mic: Worker? = null
 
@@ -89,14 +91,7 @@ class SessionAudioPump(
      * 约束：同句柄重复调用幂等；句柄变化时安全重启到新句柄（先 join 旧线程释放 `AudioTrack`）。
      */
     fun setPlaybackActive(sessionHandle: Long, active: Boolean) = synchronized(lock) {
-        val cur = playback
-        if (!active || sessionHandle == 0L) {
-            if (stopWorker(cur)) playback = null
-            return@synchronized
-        }
-        if (cur != null && cur.handle == sessionHandle && cur.running.get()) return@synchronized
-        if (!stopWorker(cur)) return@synchronized
-        playback = startWorker(sessionHandle, "nndesk-audio-play") { w -> runPlaybackLoop(w) }
+        setPlaybackActiveLocked(sessionHandle, active, ownerGeneration)
     }
 
     /**
@@ -105,14 +100,68 @@ class SessionAudioPump(
      * 约束：快速开关时必须等待旧 `AudioRecord` 真正 `release()` 后才创建新实例，避免硬件被占用而初始化失败/崩溃。
      */
     fun setMicCaptureActive(sessionHandle: Long, active: Boolean) = synchronized(lock) {
+        setMicCaptureActiveLocked(sessionHandle, active, ownerGeneration)
+    }
+
+    /**
+     * 按连接代次原子更新播放与麦克风线程归属：若 [gen] 已被回收水位（[retiredThroughGeneration]）
+     * 或当前 [ownerGeneration] 覆盖则直接忽略，防止抢占后迟到的旧代次重新拉起音频线程。
+     */
+    fun updateForGeneration(
+        gen: Long,
+        sessionHandle: Long,
+        playbackActive: Boolean,
+        micActive: Boolean,
+    ) = synchronized(lock) {
+        if (gen <= retiredThroughGeneration || gen < ownerGeneration) return@synchronized
+        ownerGeneration = gen
+        setPlaybackActiveLocked(sessionHandle, playbackActive, gen)
+        setMicCaptureActiveLocked(sessionHandle, micActive, gen)
+    }
+
+    /**
+     * 仅停止归属于 [sessionHandle] 且代次不超过 [maxGeneration]（缺省不限代次）的音频线程，
+     * 并同步推进 [retiredThroughGeneration] 水位拦截尚未进入 [updateForGeneration] 的迟到旧代次调用。
+     */
+    fun shutdownForHandle(sessionHandle: Long, maxGeneration: Long? = null) = synchronized(lock) {
+        if (maxGeneration != null && maxGeneration > retiredThroughGeneration) {
+            retiredThroughGeneration = maxGeneration
+        }
+        if (sessionHandle == 0L) return@synchronized
+        val curPlay = playback
+        if (curPlay != null && curPlay.handle == sessionHandle &&
+            (maxGeneration == null || curPlay.generation <= maxGeneration)
+        ) {
+            if (stopWorker(curPlay)) playback = null
+        }
+        val curMic = mic
+        if (curMic != null && curMic.handle == sessionHandle &&
+            (maxGeneration == null || curMic.generation <= maxGeneration)
+        ) {
+            if (stopWorker(curMic)) mic = null
+        }
+    }
+
+    private fun setPlaybackActiveLocked(sessionHandle: Long, active: Boolean, generation: Long) {
+        val cur = playback
+        if (!active || sessionHandle == 0L) {
+            if (stopWorker(cur)) playback = null
+            return
+        }
+        if (cur != null && cur.handle == sessionHandle && cur.generation == generation && cur.running.get()) return
+        if (!stopWorker(cur)) return
+        playback = startWorker(sessionHandle, generation, "nndesk-audio-play") { w -> runPlaybackLoop(w) }
+    }
+
+    private fun setMicCaptureActiveLocked(sessionHandle: Long, active: Boolean, generation: Long) {
         val cur = mic
         if (!active || sessionHandle == 0L) {
             if (stopWorker(cur)) mic = null
-            return@synchronized
+            return
         }
-        if (cur != null && cur.handle == sessionHandle && cur.running.get()) return@synchronized
-        if (!stopWorker(cur)) return@synchronized
-        mic = startWorker(sessionHandle, "nndesk-audio-mic") { w -> runMicLoop(w) }
+        if (cur != null && cur.handle == sessionHandle && cur.generation == generation && cur.running.get()) return
+        if (!stopWorker(cur)) return
+        mic = startWorker(sessionHandle, generation, "nndesk-audio-mic") { w -> runMicLoop(w) }
     }
 
     /**
@@ -125,8 +174,8 @@ class SessionAudioPump(
         if (stopWorker(mic)) mic = null
     }
 
-    private fun startWorker(handle: Long, name: String, body: (Worker) -> Unit): Worker {
-        val worker = Worker(handle)
+    private fun startWorker(handle: Long, generation: Long, name: String, body: (Worker) -> Unit): Worker {
+        val worker = Worker(handle, generation)
         worker.thread = Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             try {

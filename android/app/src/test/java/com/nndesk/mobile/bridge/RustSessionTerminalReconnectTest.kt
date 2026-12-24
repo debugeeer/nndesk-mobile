@@ -102,8 +102,11 @@ class RustSessionTerminalReconnectTest {
             val firstSession = sessions[0]
             val firstListener = listeners[0]
             assertEquals(101L, adapter.activeNativeHandleOrNull())
+            val surface = mock(Surface::class.java)
+            `when`(surface.isValid).thenReturn(true)
+            adapter.attachSurface(surface, 1920, 1080)
 
-            // 1. 推送 FAILED 终态快照 -> 立即销毁死句柄，activeNativeHandle 归零，前台服务下线
+            // 1. 推送 FAILED 终态快照 -> 立即按已挂载代次解绑 Surface、销毁死句柄，activeNativeHandle 归零，前台服务下线
             firstListener.onSessionSnapshotChanged(
                 sampleSnapshot(MobileSessionPhase.FAILED).copy(authKind = MobileAuthKind.UNATTENDED_PASSWORD),
             )
@@ -757,6 +760,196 @@ class RustSessionTerminalReconnectTest {
         assertNull(gate.beginNewGeneration { it })
         assertEquals(SessionLifecyclePhase.CLOSED, state.value.phase)
         assertNull(state.value.bannerMessage)
+    }
+
+    /** 验证 `takeSessionWithAttachment` 与 `disconnect()` 同步按精确 `(attachedHandle, attachedGeneration)` 解绑 Surface 并全局停音频。 */
+    @Test
+    fun `disconnect synchronously detaches bound surface generation and stops audio pump`() {
+        val surface = mock(Surface::class.java)
+        `when`(surface.isValid).thenReturn(true)
+        val slotSession = mock(MobileRemoteSessionInterface::class.java)
+        `when`(slotSession.nativeHandle()).thenReturn(99L)
+        val slot = SessionSurfaceSlot(
+            attachVideoSurfaceFn = { _, _, _, _ -> 41L },
+            detachVideoSurfaceFn = { _, _ -> },
+            captureSurfaceReleaseWatermarkFn = { _, _ -> 1L },
+            commitSurfacePresentationFn = { _, _, _ -> true },
+        )
+        slot.setSession(slotSession, generation = 7L)
+        assertTrue(slot.attach(surface, 1920, 1080))
+        val detached = requireNotNull(slot.takeSessionWithAttachment())
+        assertEquals(slotSession, detached.session)
+        assertEquals(7L, detached.sessionGeneration)
+        assertEquals(99L, detached.attachedHandle)
+        assertEquals(41L, detached.attachedGeneration)
+        assertNull(slot.takeSessionWithAttachment())
+
+        // 无活跃会话时预先缓存 Surface，disconnect 语义（clearPending = true）仍必须清空避免泄漏引用。
+        slot.attach(surface, 1920, 1080)
+        assertNull(slot.takeSessionWithAttachment(clearPending = true))
+        assertFalse(slot.bindPendingIfPresent(888L))
+
+        // 未挂载任何 Surface 的会话在换代回收与 disconnect() 时不得传 surface_generation=0 触发无条件解绑。
+        val noSurfaceDetaches = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val noSurfaceSessions = CopyOnWriteArrayList<FakeCoreSession>()
+        val noSurfaceAdapter = RustSessionControllerAdapter(
+            runtime = null,
+            connectRequest = sampleConnectRequest(),
+            initialDisplayName = "Work-PC",
+            initialDeviceId = "dev-no-surface",
+            defaultLandscape = true,
+            clipboardBridge = null,
+            onForegroundStateChanged = { _, _, _ -> },
+            onSessionClosed = {},
+            connectSessionFn = { _, _ ->
+                FakeCoreSession(handle = 800L + noSurfaceSessions.size + 1).apply {
+                    failReconnect = true
+                }.also { noSurfaceSessions += it }
+            },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
+            detachVideoSurfaceFn = { handle, gen -> noSurfaceDetaches += handle to gen },
+            audioPump = SessionAudioPump({ _, _, _ -> 0 }, { _, _, _ -> false }, hardware = NoOpHardware),
+        )
+        try {
+            waitUntil { noSurfaceAdapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            noSurfaceAdapter.reconnect()
+            waitUntil { noSurfaceSessions.size == 2 && noSurfaceAdapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            noSurfaceAdapter.disconnect()
+            assertTrue("未挂载 Surface 时不得调用无代次 detach(handle, 0)，实际=$noSurfaceDetaches", noSurfaceDetaches.isEmpty())
+        } finally {
+            noSurfaceAdapter.disconnect()
+        }
+
+        val detachCalls = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val pump = SessionAudioPump(
+            pullPlaybackPcm16 = { _, _, _ -> 0 },
+            pushMicPcm16 = { _, _, _ -> false },
+            hardware = BlockingFakeHardware,
+        )
+        val adapter = RustSessionControllerAdapter(
+            runtime = null,
+            connectRequest = sampleConnectRequest().copy(audioEnabled = true),
+            initialDisplayName = "Work-PC",
+            initialDeviceId = "dev-disconnect-detach",
+            defaultLandscape = true,
+            clipboardBridge = null,
+            onForegroundStateChanged = { _, _, _ -> },
+            onSessionClosed = {},
+            connectSessionFn = { _, _ ->
+                FakeCoreSession(handle = 701L).apply {
+                    snapshotProvider = { sampleSnapshot(MobileSessionPhase.STREAMING).copy(localAudioMuted = false) }
+                }
+            },
+            attachVideoSurfaceFn = { _, _, _, _ -> 55L },
+            detachVideoSurfaceFn = { handle, gen -> detachCalls += handle to gen },
+            audioPump = pump,
+        )
+        try {
+            waitUntil { adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            adapter.attachSurface(surface, 1920, 1080)
+            waitUntil { pump.playbackHandle == 701L }
+            detachCalls.clear()
+            adapter.disconnect()
+            // disconnect() 返回时必须已完成同步 JNI 解绑与全局音频停机，不依赖异步协程。
+            assertTrue("应同步解绑 (701, 55)，实际=$detachCalls", detachCalls.contains(701L to 55L))
+            assertEquals(0L, pump.playbackHandle)
+            assertEquals(0L, pump.micHandle)
+        } finally {
+            adapter.disconnect()
+            pump.shutdown()
+        }
+    }
+
+    /** 验证 [SessionAudioPump] 按 `(handle, generation)` 隔离：旧代次迟到停机与同步均不得误停新代次（含句柄复用）。 */
+    @Test
+    fun `audio pump ignores stale generation shutdown and update even when handle is reused`() {
+        val pump = SessionAudioPump(
+            pullPlaybackPcm16 = { _, _, _ -> 0 },
+            pushMicPcm16 = { _, _, _ -> false },
+            hardware = BlockingFakeHardware,
+        )
+        try {
+            // 1. G1(1001, gen=1) -> G3(3003, gen=3) -> G1 迟到 shutdownForHandle(1001, maxGeneration=1) 不影响 G3
+            pump.updateForGeneration(gen = 1L, sessionHandle = 1001L, playbackActive = true, micActive = true)
+            assertEquals(1001L, pump.playbackHandle)
+            assertEquals(1001L, pump.micHandle)
+            pump.updateForGeneration(gen = 3L, sessionHandle = 3003L, playbackActive = true, micActive = true)
+            assertEquals(3003L, pump.playbackHandle)
+            assertEquals(3003L, pump.micHandle)
+            pump.shutdownForHandle(sessionHandle = 1001L, maxGeneration = 1L)
+            assertEquals(3003L, pump.playbackHandle)
+            assertEquals(3003L, pump.micHandle)
+
+            // 2. 极端句柄整数值复用：G1(1001, gen=1) -> G3(1001, gen=3) -> G1 迟到停机与状态更新均被拒绝
+            pump.shutdown()
+            assertEquals(0L, pump.playbackHandle)
+            assertEquals(0L, pump.micHandle)
+            val freshPump = SessionAudioPump(
+                pullPlaybackPcm16 = { _, _, _ -> 0 },
+                pushMicPcm16 = { _, _, _ -> false },
+                hardware = BlockingFakeHardware,
+            )
+            try {
+                freshPump.updateForGeneration(gen = 1L, sessionHandle = 1001L, playbackActive = true, micActive = true)
+                freshPump.updateForGeneration(gen = 3L, sessionHandle = 1001L, playbackActive = true, micActive = true)
+                freshPump.shutdownForHandle(sessionHandle = 1001L, maxGeneration = 1L)
+                freshPump.updateForGeneration(gen = 1L, sessionHandle = 1001L, playbackActive = false, micActive = false)
+                assertEquals(1001L, freshPump.playbackHandle)
+                assertEquals(1001L, freshPump.micHandle)
+                freshPump.shutdown()
+                assertEquals(0L, freshPump.playbackHandle)
+                assertEquals(0L, freshPump.micHandle)
+            } finally {
+                freshPump.shutdown()
+            }
+            // 3. 迟到 updateForGeneration 竞态：G1(gen=1) 尚未进入泵前被 G3 触发 shutdownForHandle(maxGeneration=1)，随后 G1 恢复不得拉起音频而 G3 正常通行
+            val racePump = SessionAudioPump(
+                pullPlaybackPcm16 = { _, _, _ -> 0 },
+                pushMicPcm16 = { _, _, _ -> false },
+                hardware = BlockingFakeHardware,
+            )
+            try {
+                racePump.shutdownForHandle(sessionHandle = 1001L, maxGeneration = 1L)
+                racePump.updateForGeneration(gen = 1L, sessionHandle = 1001L, playbackActive = true, micActive = true)
+                assertEquals(0L, racePump.playbackHandle)
+                assertEquals(0L, racePump.micHandle)
+                racePump.updateForGeneration(gen = 3L, sessionHandle = 3003L, playbackActive = true, micActive = true)
+                assertEquals(3003L, racePump.playbackHandle)
+                assertEquals(3003L, racePump.micHandle)
+            } finally {
+                racePump.shutdown()
+            }
+        } finally {
+            pump.shutdown()
+        }
+    }
+
+    /** 保持音频工作线程存活直至收到释放/中断的可控假硬件，用于确定性校验音频泵归属隔离。 */
+    private object BlockingFakeHardware : AudioHardware {
+        override fun openTrack(sampleRate: Int, framesPer10ms: Int): PlaybackSink = object : PlaybackSink {
+            override fun play() = Unit
+            override fun isPlaying(): Boolean = true
+            override fun write(buffer: ShortArray, offset: Int, samples: Int): Int = samples
+            override fun pauseAndFlush() = Unit
+            override fun release() = Unit
+        }
+
+        override fun openRecord(sampleRate: Int, framesPer10ms: Int): CaptureSource = object : CaptureSource {
+            private val closed = AtomicInteger(0)
+            override fun start() = Unit
+            override fun read(buffer: ShortArray, samples: Int): Int {
+                if (closed.get() != 0) return -1
+                return try {
+                    Thread.sleep(20L)
+                    0
+                } catch (_: InterruptedException) {
+                    -1
+                }
+            }
+            override fun release() {
+                closed.set(1)
+            }
+        }
     }
 
     private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {

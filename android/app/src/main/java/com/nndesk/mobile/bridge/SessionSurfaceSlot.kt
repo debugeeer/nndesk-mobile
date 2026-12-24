@@ -5,6 +5,17 @@ import android.view.Surface
 import com.nndesk.mobile.core.MobileRemoteSessionInterface
 
 /**
+ * 原子摘除会话时一并带出的 Surface 绑定快照与会话代次，
+ * 供锁外同步执行 JNI Surface 解绑并按 `(handle, sessionGeneration)` 精准回收音频泵。
+ */
+internal data class DetachedSession(
+    val session: MobileRemoteSessionInterface,
+    val sessionGeneration: Long,
+    val attachedHandle: Long,
+    val attachedGeneration: Long,
+)
+
+/**
  * 远程桌面 `Surface` 预挂载与活跃会话句柄同步锁槽位（从 [RustSessionControllerAdapter] 拆出以保持单文件精简）。
  *
  * 设计原因：支持 `SurfaceView` 在 QUIC 握手完成前先到达时缓存 `Surface`，握手完成后 0ms 自动挂载硬解；
@@ -25,38 +36,70 @@ internal class SessionSurfaceSlot(
     private var attachedWidth: Int = 0
     private var attachedHeight: Int = 0
     private var attachedGeneration: Long = 0L
+    private var sessionGeneration: Long = 0L
 
     @Volatile
     var session: MobileRemoteSessionInterface? = null
         private set
 
-    /** 安装新的活跃会话句柄。 */
-    fun setSession(next: MobileRemoteSessionInterface) {
-        synchronized(lock) { session = next }
+    /** 安装新的活跃会话句柄及其所属连接代次（纯内存操作，可在 `stateGate.lock` 内安全调用）。 */
+    fun setSession(next: MobileRemoteSessionInterface, generation: Long = 0L) {
+        synchronized(lock) {
+            session = next
+            sessionGeneration = generation
+        }
     }
 
     /** 原子摘下并清空当前会话句柄，保留已缓存 `Surface` 以便重连后自动复挂。 */
-    fun takeSession(): MobileRemoteSessionInterface? = synchronized(lock) {
-        val old = session
-        session = null
-        attachedHandle = 0L
-        attachedSurface = null
-        attachedWidth = 0
-        attachedHeight = 0
-        attachedGeneration = 0L
-        old
+    fun takeSession(): MobileRemoteSessionInterface? = takeSessionWithAttachment()?.session
+
+    /**
+     * 原子摘下当前会话及 Surface 绑定信息（纯内存操作，供锁外精准同步解绑与停音频）。
+     * `clearPending = true` 仅在永久 `disconnect()` 时使用，避免已关闭的适配器继续持有 `Surface` 引用；
+     * 换代重连保持 `false` 以保留预挂载 `Surface`。
+     */
+    fun takeSessionWithAttachment(clearPending: Boolean = false): DetachedSession? = synchronized(lock) {
+        if (clearPending) {
+            pendingSurface = null
+            pendingWidth = 0
+            pendingHeight = 0
+        }
+        val old = session ?: return@synchronized null
+        val detached = DetachedSession(
+            session = old,
+            sessionGeneration = sessionGeneration,
+            attachedHandle = attachedHandle,
+            attachedGeneration = attachedGeneration,
+        )
+        clearSessionFieldsLocked()
+        detached
     }
 
     /** 仅当槽位仍持有 [expected] 时原子摘除，防止过期代次误摘或重复回收已接管的新句柄。 */
-    fun takeSessionIfSame(expected: MobileRemoteSessionInterface): Boolean = synchronized(lock) {
-        if (session !== expected) return@synchronized false
+    fun takeSessionIfSame(expected: MobileRemoteSessionInterface): Boolean =
+        takeSessionIfSameWithAttachment(expected) != null
+
+    /** 仅当槽位仍持有 [expected] 时原子摘除并返回其代次与 Surface 绑定快照。 */
+    fun takeSessionIfSameWithAttachment(expected: MobileRemoteSessionInterface): DetachedSession? = synchronized(lock) {
+        if (session !== expected) return@synchronized null
+        val detached = DetachedSession(
+            session = expected,
+            sessionGeneration = sessionGeneration,
+            attachedHandle = attachedHandle,
+            attachedGeneration = attachedGeneration,
+        )
+        clearSessionFieldsLocked()
+        detached
+    }
+
+    private fun clearSessionFieldsLocked() {
         session = null
+        sessionGeneration = 0L
         attachedHandle = 0L
         attachedSurface = null
         attachedWidth = 0
         attachedHeight = 0
         attachedGeneration = 0L
-        true
     }
 
     /**
