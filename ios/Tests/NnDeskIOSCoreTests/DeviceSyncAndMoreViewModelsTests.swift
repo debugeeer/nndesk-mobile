@@ -160,6 +160,10 @@ final class DeviceSyncAndMoreViewModelsTests: XCTestCase {
         )
         let mock = MockMobileBackend(devices: [original])
         let store = ConsoleStore(backend: mock)
+        for _ in 0..<200 where store.devices != [original] {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.devices, [original])
         var toasts: [(text: String, style: ToastStyle)] = []
         store.onToast = { text, style in
             toasts.append((text, style))

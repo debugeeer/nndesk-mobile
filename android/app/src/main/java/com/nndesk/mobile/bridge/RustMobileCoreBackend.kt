@@ -201,9 +201,7 @@ class RustMobileCoreBackend(
                         DeviceMutationResultUi.Success
                     },
                     onFailure = { err ->
-                        val message = readableError(err)
-                        emitBanner(message, isError = true)
-                        DeviceMutationResultUi.Failure(message)
+                        handleDeviceMutationFailure(err, sessionExpiryHandler, ::emitBanner)
                     },
                 )
         }
@@ -219,7 +217,9 @@ class RustMobileCoreBackend(
             } else {
                 outcome.exceptionOrNull()?.let { err ->
                     if (isSessionAuthFailure(err)) {
-                        runCatching { sessionExpiryHandler.handleSyncFailure(err) }
+                        sessionExpiryHandler.handleSyncFailure(err)
+                    } else {
+                        emitBanner(readableError(err), isError = true)
                     }
                 }
             }
@@ -235,9 +235,7 @@ class RustMobileCoreBackend(
                         DeviceMutationResultUi.Success
                     },
                     onFailure = { err ->
-                        val message = readableError(err)
-                        emitBanner(message, isError = true)
-                        DeviceMutationResultUi.Failure(message)
+                        handleDeviceMutationFailure(err, sessionExpiryHandler, ::emitBanner)
                     },
                 )
         }
@@ -258,9 +256,7 @@ class RustMobileCoreBackend(
                     DeviceMutationResultUi.Success
                 },
                 onFailure = { err ->
-                    val message = readableError(err)
-                    emitBanner(message, isError = true)
-                    DeviceMutationResultUi.Failure(message)
+                    handleDeviceMutationFailure(err, sessionExpiryHandler, ::emitBanner)
                 },
             )
     }
@@ -274,9 +270,7 @@ class RustMobileCoreBackend(
                         DeviceMutationResultUi.Success
                     },
                     onFailure = { err ->
-                        val message = readableError(err)
-                        emitBanner(message, isError = true)
-                        DeviceMutationResultUi.Failure(message)
+                        handleDeviceMutationFailure(err, sessionExpiryHandler, ::emitBanner)
                     },
                 )
         }
@@ -298,9 +292,7 @@ class RustMobileCoreBackend(
                         DeviceMutationResultUi.Success
                     },
                     onFailure = { err ->
-                        val message = readableError(err)
-                        emitBanner(message, isError = true)
-                        DeviceMutationResultUi.Failure(message)
+                        handleDeviceMutationFailure(err, sessionExpiryHandler, ::emitBanner)
                     },
                 )
         }

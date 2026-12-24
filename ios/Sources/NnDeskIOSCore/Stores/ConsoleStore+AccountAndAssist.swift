@@ -257,11 +257,16 @@ extension ConsoleStore {
     public func updateSettings(_ mutate: (inout AppPreferences) -> Void) {
         var draft = settings
         mutate(&draft)
+        // 普通偏好保存不得写回陈旧设备名，始终沿用本机只读投影里的权威名称。
+        if let authoritative = LiveRustTypeMappers.authoritativeLocalDeviceName(from: moreDevices) {
+            draft.deviceName = authoritative
+        }
         if let backend, let saved = try? backend.saveSettings(draft) {
             settings = saved
         } else {
             settings = draft
         }
+        syncSettingsDeviceNameFromLocalProjection()
     }
 
     public func exportDiagnosticLogs() -> String {

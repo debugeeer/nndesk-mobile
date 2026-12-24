@@ -55,10 +55,7 @@ public struct DeviceRenameSheet: View {
                     text: Binding(
                         get: { form.draft },
                         set: { next in
-                            form.draft = next
-                            if form.errorMessage != nil {
-                                form.errorMessage = nil
-                            }
+                            form.updateDraft(next)
                         }
                     )
                 )

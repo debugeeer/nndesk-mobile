@@ -220,6 +220,7 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public var deleteFailureError: String?
     public var wakeFailureError: String?
     public private(set) var refreshHeartbeatCallCount: Int = 0
+    public private(set) var listDevicesCallCount: Int = 0
     public private(set) var loadDeviceSnapshotCallCount: Int = 0
     public private(set) var renameLocalDeviceCallCount: Int = 0
     public private(set) var registrationInviteCodes: [String?] = []
@@ -275,7 +276,12 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public func cacheDirPath() -> String { mockCacheDir }
     public func notifyNetworkChanged() { lock.withLock { networkChangedCount += 1 } }
     public func setLanDiscoveryEnabled(_ enabled: Bool) { lock.withLock { lanDiscoveryEnabledFlag = enabled } }
-    public func listDevices() throws -> [DeviceItem] { lock.withLock { mockDevices } }
+    public func listDevices() throws -> [DeviceItem] {
+        lock.withLock {
+            listDevicesCallCount += 1
+            return mockDevices
+        }
+    }
 
     public func listMoreDevices() throws -> [DeviceInfoItemUI] {
         try lock.withLock {

@@ -1,6 +1,7 @@
 // @author kongweiguang
 package com.nndesk.mobile.bridge
 
+import com.nndesk.mobile.bridge.RustCoreMappers.readableError
 import com.nndesk.mobile.core.MobileException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -68,4 +69,22 @@ internal class AccountSessionExpiryHandler(
         state.update { it.applySessionExpiredNotice() }
         return true
     }
+}
+
+/**
+ * 统一设备写操作失败出口：401 先刷新账号快照并清理陈旧主机/更多投影，再返回统一过期提示；
+ * 普通业务/网络失败保持原有错误横幅语义，绝不误清账号数据。
+ */
+internal suspend fun handleDeviceMutationFailure(
+    error: Throwable,
+    handler: AccountSessionExpiryHandler,
+    emitBanner: (String, Boolean) -> Unit,
+): DeviceMutationResultUi {
+    if (isSessionAuthFailure(error)) {
+        handler.handleSyncFailure(error)
+        return DeviceMutationResultUi.Failure(SESSION_EXPIRED_NOTICE)
+    }
+    val message = readableError(error)
+    emitBanner(message, true)
+    return DeviceMutationResultUi.Failure(message)
 }

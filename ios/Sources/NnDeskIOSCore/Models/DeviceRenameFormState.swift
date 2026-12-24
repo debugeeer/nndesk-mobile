@@ -69,6 +69,17 @@ public final class RenameFormState {
         isSubmitting = false
     }
 
+    /// 更新草稿并立即清除旧错误，供跨模块输入框绑定；禁止外部直接写 `errorMessage`。
+    public func updateDraft(_ value: String) {
+        draft = value
+        clearError()
+    }
+
+    /// 清除内联错误提示。
+    public func clearError() {
+        errorMessage = nil
+    }
+
     /// 执行一次提交；返回服务端/内核规范化后的权威名称，失败或校验不通过返回 `nil`。
     @discardableResult
     public func submit(_ operation: @MainActor (String) async throws -> String) async -> String? {

@@ -94,7 +94,8 @@ fn runtime_persists_ed25519_identity_and_settings_with_keystore_provider() {
             custom_relay_urls: Vec::new(),
         })
         .expect("save settings");
-    assert_eq!(updated.device_name, "Kong Pixel");
+    // 普通偏好保存绝不覆盖权威设备名；请求里夹带的旧设备名必须被忽略。
+    assert_eq!(updated.device_name, "Pixel 8 Pro");
     assert_eq!(updated.theme_mode, MobileThemeMode::Dark);
     assert_eq!(
         updated.default_interaction_mode,
@@ -107,8 +108,41 @@ fn runtime_persists_ed25519_identity_and_settings_with_keystore_provider() {
     let rt2 = MobileCoreRuntime::create(cfg, keystore).expect("reopen rt2");
     assert_eq!(rt2.local_endpoint_id(), ep1);
     let loaded = rt2.load_settings();
-    assert_eq!(loaded.device_name, "Kong Pixel");
+    assert_eq!(loaded.device_name, "Pixel 8 Pro");
     assert_eq!(loaded.default_quality_preset, MobileQualityPreset::Ultra);
+}
+
+#[test]
+fn ordinary_preference_save_preserves_authoritative_device_name_over_stale_request() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = Arc::new(MemoryKeystoreMock::default());
+    let cfg = MobileRuntimeConfig {
+        files_dir: dir.path().join("files").to_string_lossy().into_owned(),
+        cache_dir: dir.path().join("cache").to_string_lossy().into_owned(),
+        device_name: "Initial Phone".to_string(),
+        client_os: Some("ios".to_string()),
+    };
+    let rt = MobileCoreRuntime::create(cfg.clone(), keystore.clone()).expect("create rt");
+    let canonical =
+        pollster_block_on(Arc::clone(&rt).rename_local_device("Server Authoritative".to_string()))
+            .expect("rename local device");
+    assert_eq!(canonical, "Server Authoritative");
+
+    let mut stale = rt.load_settings();
+    stale.device_name = "Stale Old Name".to_string();
+    stale.theme_mode = MobileThemeMode::Dark;
+    stale.default_quality_preset = MobileQualityPreset::Smooth;
+    let saved = Arc::clone(&rt).save_settings(stale).expect("save settings");
+    assert_eq!(saved.device_name, "Server Authoritative");
+    assert_eq!(saved.theme_mode, MobileThemeMode::Dark);
+    assert_eq!(saved.default_quality_preset, MobileQualityPreset::Smooth);
+    assert_eq!(rt.load_settings().device_name, "Server Authoritative");
+    drop(rt);
+
+    let reopened = MobileCoreRuntime::create(cfg, keystore).expect("reopen rt");
+    let loaded = reopened.load_settings();
+    assert_eq!(loaded.device_name, "Server Authoritative");
+    assert_eq!(loaded.theme_mode, MobileThemeMode::Dark);
 }
 
 #[test]

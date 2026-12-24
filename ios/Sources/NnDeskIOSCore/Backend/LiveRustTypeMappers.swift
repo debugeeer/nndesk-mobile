@@ -130,6 +130,13 @@ enum LiveRustTypeMappers {
         )
     }
 
+    /// 从「更多」只读投影提取本机权威名称，供偏好快照与页面显示保持一致。
+    static func authoritativeLocalDeviceName(from moreDevices: [DeviceInfoItemUI]) -> String? {
+        guard let local = moreDevices.first(where: \.isLocal) else { return nil }
+        let trimmed = local.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     static func toParsedAssist(_ p: MobileParsedAssistInput) -> ParsedAssistTicket {
         ParsedAssistTicket(
             valid: p.valid,

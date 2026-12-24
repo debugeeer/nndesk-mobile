@@ -143,18 +143,26 @@ impl MobileCoreRuntime {
         &self,
         id: nndesk_domain::DeviceId,
     ) -> Result<(Device, Option<AccountScope>), MobileError> {
-        if let Some(scope) = self.account.active_account_scope()
-            && let Some(device) = self.device_repo.get_account_device(&scope, id).await?
-        {
+        if let Some(scope) = self.account.active_account_scope() {
+            let device = self
+                .device_repo
+                .get_account_device(&scope, id)
+                .await?
+                .ok_or_else(|| MobileError::NotFound {
+                    reason: "目标设备已不在当前账号设备列表中，请刷新后重试".to_string(),
+                })?;
             return Ok((device, Some(scope)));
         }
-        Ok((self.load_device(id).await?, None))
+        Ok((self.load_local_device(id).await?, None))
     }
 
-    async fn load_device(&self, id: nndesk_domain::DeviceId) -> Result<Device, MobileError> {
+    /// 未登录时只解析本机来源设备，避免仅因账号绑定而创建的 `AccountOnly` 行可被离线改名或删除。
+    async fn load_local_device(&self, id: nndesk_domain::DeviceId) -> Result<Device, MobileError> {
         self.device_repo
-            .get_device(id)
+            .list_local_devices()
             .await?
+            .into_iter()
+            .find(|device| device.id == id)
             .ok_or_else(|| MobileError::NotFound {
                 reason: "目标设备不存在".to_owned(),
             })
@@ -377,7 +385,10 @@ impl MobileCoreRuntime {
                     .clone()
             });
             let expected_rev = current.revision;
+            // 普通偏好保存只更新外观/串流/中继等设置，设备名只允许由本机重命名或服务端权威回拉修改。
+            let authoritative_device_name = rt.current_device_name();
             settings.apply_to_app_settings(&mut current, &rt.client_os);
+            current.device_name = authoritative_device_name;
             let saved = rt
                 .settings_store
                 .save_if_revision_matches(&current, expected_rev)

@@ -691,4 +691,93 @@ mod tests {
         }));
         let _ = browser;
     }
+
+    fn signed_in_session() -> StoredMobileAccount {
+        StoredMobileAccount {
+            server_url: "https://a.example".to_string(),
+            user_id: Some("u-a".to_string()),
+            username: "kong".to_string(),
+            token: "token-a".to_string(),
+            relay_url: None,
+            relay_quic_port: None,
+            relay_stun_ports: None,
+            relay_quic_cert_pem: None,
+            legacy_server_mode: false,
+            synced_host_count: 1,
+            last_synced_unix_secs: None,
+            trusted_host_endpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn signed_in_mutations_never_fall_back_to_global_local_row() {
+        let rt = runtime();
+        let ep = EndpointIdentity::parse("3".repeat(32)).unwrap();
+        let local = Device::new("Local Only", ep, DeviceOs::Windows, Utc::now()).unwrap();
+        rt.tokio_rt
+            .block_on(rt.device_repo.save_device(&local))
+            .expect("save local row");
+        {
+            let mut guard = rt.account.state.lock().unwrap();
+            guard.session = Some(signed_in_session());
+        }
+        let id = local.id.to_string();
+        let mac = Some("aa:bb:cc:dd:ee:ff".to_string());
+
+        let rename = rt
+            .tokio_rt
+            .block_on(rt.rename_device_inner(&id, "Hacked".to_string()));
+        assert!(matches!(rename, Err(MobileError::NotFound { .. })));
+        let favorite = rt
+            .tokio_rt
+            .block_on(rt.set_device_favorite_inner(&id, true));
+        assert!(matches!(favorite, Err(MobileError::NotFound { .. })));
+        let wol = rt
+            .tokio_rt
+            .block_on(rt.configure_device_wol_inner(&id, mac, None, None));
+        assert!(matches!(wol, Err(MobileError::NotFound { .. })));
+        let wake = rt.tokio_rt.block_on(rt.wake_device_inner(&id));
+        assert!(matches!(wake, Err(MobileError::NotFound { .. })));
+        let delete = rt.tokio_rt.block_on(rt.delete_device_inner(&id));
+        assert!(matches!(delete, Err(MobileError::NotFound { .. })));
+
+        let preserved = rt
+            .tokio_rt
+            .block_on(rt.device_repo.get_device(local.id))
+            .expect("read local row")
+            .expect("local row must remain untouched");
+        assert_eq!(preserved.name, "Local Only");
+        assert!(!preserved.favorite);
+        assert!(preserved.wol.is_none());
+    }
+
+    #[test]
+    fn signed_out_mutations_ignore_unlinked_account_only_rows() {
+        let rt = runtime();
+        let ep = EndpointIdentity::parse("4".repeat(32)).unwrap();
+        let account_only = Device::new("Account Only", ep, DeviceOs::Windows, Utc::now()).unwrap();
+        rt.tokio_rt
+            .block_on(rt.device_repo.save_device(&account_only))
+            .expect("save row");
+        rt.tokio_rt
+            .block_on(rt.device_repo.set_device_provenance(
+                account_only.id,
+                nndesk_domain::LocalDeviceProvenance::AccountOnly,
+            ))
+            .expect("mark account-only");
+
+        let id = account_only.id.to_string();
+        let rename = rt
+            .tokio_rt
+            .block_on(rt.rename_device_inner(&id, "Hacked".to_string()));
+        assert!(matches!(rename, Err(MobileError::NotFound { .. })));
+        let delete = rt.tokio_rt.block_on(rt.delete_device_inner(&id));
+        assert!(matches!(delete, Err(MobileError::NotFound { .. })));
+        let preserved = rt
+            .tokio_rt
+            .block_on(rt.device_repo.get_device(account_only.id))
+            .expect("read row")
+            .expect("row remains");
+        assert_eq!(preserved.name, "Account Only");
+    }
 }

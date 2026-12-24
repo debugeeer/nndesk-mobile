@@ -143,6 +143,83 @@ class SessionExpiryUiTest {
     }
 
     @Test
+    fun `device mutation 401s refresh snapshot clear stale hosts and publish expiry notice`() = runBlocking {
+        val mutations = listOf("renameDevice", "toggleFavorite", "configureDeviceWol", "deleteDevice")
+        for (mutation in mutations) {
+            val localDevice = DeviceCardUi(
+                deviceId = "local-saved",
+                endpointId = "local-ep",
+                name = "本地保留设备",
+                discoverySource = DiscoverySourceUi.SAVED,
+            )
+            val staleAccountHost = DeviceCardUi(
+                deviceId = "account-host",
+                endpointId = "host-ep",
+                name = "家里主力台式机",
+                discoverySource = DiscoverySourceUi.ACCOUNT_SYNC,
+                sameAccountTrusted = true,
+            )
+            val localInfo = deviceInfo("local-ep", "Pixel 9 Pro", isLocal = true)
+            val remoteController = deviceInfo("remote-controller", "家里主力台式机", isLocal = false)
+            val serverUrl = "https://account.example.com"
+            val state = MutableStateFlow(
+                ConsoleUiState(
+                    localEndpointId = "local-ep",
+                    localDeviceName = "Pixel 9 Pro",
+                    devices = listOf(localDevice, staleAccountHost),
+                    lanPeers = listOf(staleAccountHost),
+                    moreDevices = listOf(localInfo, remoteController),
+                    expandedDeviceId = staleAccountHost.deviceId,
+                    account = AccountStateUi(
+                        loggedIn = true,
+                        serverUrl = serverUrl,
+                        username = "kong",
+                        syncedDeviceCount = 1,
+                        errorMessage = "旧错误",
+                    ),
+                ),
+            )
+
+            var reloadCount = 0
+            val handler = AccountSessionExpiryHandler(state) {
+                reloadCount += 1
+                state.update { current ->
+                    current.copy(
+                        devices = listOf(localDevice),
+                        lanPeers = emptyList(),
+                        moreDevices = listOf(localInfo),
+                        account = AccountStateUi(serverUrl = current.account.serverUrl),
+                    )
+                }
+            }
+
+            val result = handleDeviceMutationFailure(
+                MobileException.AuthFailed("401 on $mutation"),
+                handler,
+            ) { _, _ -> }
+
+            assertEquals("$mutation must map to failure", true, result is DeviceMutationResultUi.Failure)
+            assertEquals(
+                "$mutation must expose unified expiry notice",
+                SESSION_EXPIRED_NOTICE,
+                (result as DeviceMutationResultUi.Failure).message,
+            )
+            assertEquals("$mutation must refresh account snapshot once", 1, reloadCount)
+            val after = state.value
+            assertFalse("$mutation must clear logged-in state", after.account.loggedIn)
+            assertEquals(serverUrl, after.account.serverUrl)
+            assertEquals(SESSION_EXPIRED_NOTICE, after.account.errorMessage)
+            assertEquals(SESSION_EXPIRED_NOTICE, after.bannerMessage)
+            assertTrue(after.bannerIsError)
+            assertEquals(listOf(localDevice.deviceId), after.devices.map { it.deviceId })
+            assertTrue(after.lanPeers.isEmpty())
+            assertEquals(listOf(localInfo), after.moreDevices)
+            assertTrue(after.moreDevices.all { it.isLocal })
+            assertEquals(null, after.expandedDeviceId)
+        }
+    }
+
+    @Test
     fun `auth failure detection follows wrapped cause chain`() {
         assertTrue(isSessionAuthFailure(MobileException.AuthFailed("401")))
         assertTrue(isSessionAuthFailure(IllegalStateException("wrapper", MobileException.AuthFailed("401"))))
