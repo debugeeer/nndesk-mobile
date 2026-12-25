@@ -81,8 +81,9 @@ internal fun SessionWindowFitAutoSyncEffect(
 }
 
 /**
- * 监听横竖屏/折叠屏内外屏画布尺寸变化：当「自适应手机屏幕比例」（扩展或独占超级屏）处于激活且非过渡态时，
- * 经 `350ms` 防抖自动按最新屏幕比例重同步虚拟屏分辨率，避免折叠屏展开/折叠后画面比例错位。
+ * 监听横竖屏/折叠屏内外屏画布尺寸变化：当「自适应手机屏幕比例（扩展副屏）」处于激活且非过渡态时，
+ * 经 `350ms` 防抖自动按最新屏幕比例重同步虚拟屏分辨率；独占超级屏跳过自动卸载重挂，
+ * 避免频繁触发 Windows `MttVDD` PnP 重排与物理屏闪烁。
  */
 @Composable
 internal fun SessionAdaptiveDisplayAutoSyncEffect(
@@ -97,20 +98,27 @@ internal fun SessionAdaptiveDisplayAutoSyncEffect(
     deviceMaxRefreshHz: Float,
     controller: RemoteSessionController,
 ) {
-    val (targetW, targetH) = SessionViewportGeometry.computeAdaptiveMobileResolution(
-        screenWidthPx = fullWidthPx.roundToInt().coerceAtLeast(1280),
-        screenHeightPx = fullHeightPx.roundToInt().coerceAtLeast(720),
-        isLandscape = landscapeLocked,
-    )
+    val rawW = fullWidthPx.roundToInt()
+    val rawH = fullHeightPx.roundToInt()
+    val hasValidSize = rawW >= 100 && rawH >= 100
+    val (targetW, targetH) = if (hasValidSize) {
+        SessionViewportGeometry.computeAdaptiveMobileResolution(
+            screenWidthPx = rawW,
+            screenHeightPx = rawH,
+            isLandscape = landscapeLocked || rawW > rawH,
+        )
+    } else {
+        0 to 0
+    }
     val targetHz = deviceMaxRefreshHz.roundToInt().coerceIn(30, 120)
     var lastSyncedTarget by remember { mutableStateOf<Triple<Int, Int, Boolean>?>(null) }
 
-    LaunchedEffect(enabled, exclusive, pending, supportsVirtualDisplay, canMutate, targetW, targetH, targetHz) {
-        if (!enabled || !supportsVirtualDisplay || !canMutate) {
+    LaunchedEffect(enabled, exclusive, pending, supportsVirtualDisplay, canMutate, hasValidSize, targetW, targetH, targetHz) {
+        if (!enabled || exclusive || !supportsVirtualDisplay || !canMutate) {
             lastSyncedTarget = null
             return@LaunchedEffect
         }
-        if (pending) {
+        if (pending || !hasValidSize) {
             return@LaunchedEffect
         }
         val current = Triple(targetW, targetH, exclusive)
@@ -285,10 +293,12 @@ internal fun DisplayManagementSection(
         }
 
         val computeAdaptiveParams = {
+            val rawW = containerWidthPx.roundToInt().coerceAtLeast(360)
+            val rawH = containerHeightPx.roundToInt().coerceAtLeast(360)
             val (targetW, targetH) = SessionViewportGeometry.computeAdaptiveMobileResolution(
-                screenWidthPx = containerWidthPx.roundToInt().coerceAtLeast(1280),
-                screenHeightPx = containerHeightPx.roundToInt().coerceAtLeast(720),
-                isLandscape = uiState.landscapeLocked,
+                screenWidthPx = rawW,
+                screenHeightPx = rawH,
+                isLandscape = uiState.landscapeLocked || rawW > rawH,
             )
             val targetHz = deviceMaxRefreshHz.roundToInt().coerceIn(30, 120)
             Triple(targetW, targetH, targetHz)
@@ -309,7 +319,7 @@ internal fun DisplayManagementSection(
                     "自动创建贴合本机全面屏比例的无黑边专属桌面"
             },
             checked = uiState.phoneAspectVirtualDisplayEnabled,
-            enabled = uiState.capabilities.supportsVirtualDisplay && canMutate && !uiState.phoneAspectVirtualDisplayPending,
+            enabled = uiState.capabilities.supportsVirtualDisplay && canMutate,
             onCheckedChange = { enable ->
                 val (targetW, targetH, targetHz) = computeAdaptiveParams()
                 controller.setPhoneAspectVirtualDisplay(
@@ -330,7 +340,7 @@ internal fun DisplayManagementSection(
                 SelectableChipButton(
                     text = "扩展副屏",
                     selected = uiState.phoneAspectVirtualDisplayEnabled && !uiState.phoneAspectVirtualDisplayExclusive,
-                    enabled = canMutate && !uiState.phoneAspectVirtualDisplayPending,
+                    enabled = canMutate,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         val (targetW, targetH, targetHz) = computeAdaptiveParams()
@@ -350,7 +360,7 @@ internal fun DisplayManagementSection(
                         "独占超级屏（仅 Win）"
                     },
                     selected = uiState.phoneAspectVirtualDisplayEnabled && uiState.phoneAspectVirtualDisplayExclusive,
-                    enabled = canMutate && !uiState.phoneAspectVirtualDisplayPending,
+                    enabled = canMutate,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         val (targetW, targetH, targetHz) = computeAdaptiveParams()
