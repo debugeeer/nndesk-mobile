@@ -32,6 +32,39 @@ pub fn is_service_takeover_deadline_active(deadline: Option<Instant>, now: Insta
     deadline.is_some_and(|until| now <= until)
 }
 
+/// 重连触发来源：用于持有 `reconnect_mutex` 后区分自动网络重连与用户手动重试的抢占策略。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReconnectOrigin {
+    NetworkAuto,
+    Manual,
+}
+
+/// 单次重连执行结果：携带进入替换旧代次临界区后采样的掉线代次基准，避免迟到旧掉线误触发二次重连。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReconnectOutcome {
+    Reconnected { attempt_drop_gen: u64 },
+    Skipped,
+}
+
+/// RAII 守卫：在替换旧连接代次期间屏蔽同一代次迟到的 `on_transport_dropped`，退出时无条件清理。
+struct ReplacingGenerationGuard<'a> {
+    session: &'a MobileRemoteSession,
+    generation: SessionGeneration,
+}
+
+impl Drop for ReplacingGenerationGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .session
+            .mirror
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.replacing_generation == Some(self.generation) {
+            guard.replacing_generation = None;
+        }
+    }
+}
+
 impl MobileRemoteSession {
     /// 记录被控端 `HostServiceTakeover` 移交通知的 15 秒有界截止时刻。
     ///
@@ -235,6 +268,16 @@ impl MobileRemoteSession {
             self.begin_service_takeover_reconnect().await;
             return;
         }
+        {
+            let guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.replacing_generation == Some(dropped_gen) {
+                return;
+            }
+            // 在 mirror 临界区内推进掉线代次，与重连入口设置 replacing_generation 原子配对，
+            // 避免重绑关闭旧连接产生的迟到掉线误触发二次重连。
+            self.transport_drop_generation
+                .fetch_add(1, Ordering::SeqCst);
+        }
         self.rpc_hub.fail_all(reason);
         crate::session::network_reconnect::spawn_network_auto_reconnect(
             Arc::clone(self),
@@ -244,45 +287,58 @@ impl MobileRemoteSession {
 
     /// 执行 Wi-Fi ↔ 5G 切网或手动触发的单飞代次平滑重连，并重新拉起三平面数据泵。
     pub(crate) async fn trigger_network_reconnect(self: &Arc<Self>) -> Result<(), MobileError> {
-        self.trigger_network_reconnect_inner(None).await
+        let _ = self
+            .trigger_network_reconnect_inner(None, ReconnectOrigin::Manual)
+            .await?;
+        Ok(())
     }
 
-    /// 单飞串行化切网、断流与手动重连：持有 `reconnect_mutex` 防止并发重入泄漏旧后台泵。
+    /// 单飞串行化切网、断流与手动重连：持有 `reconnect_mutex` 防止并发重入泄漏旧后台泵，
+    /// 并在锁内让自动网络重连主动礼让正在进行的 `HostServiceTakeover`。
     pub(crate) async fn trigger_network_reconnect_inner(
         self: &Arc<Self>,
         expected_gen: Option<SessionGeneration>,
-    ) -> Result<(), MobileError> {
+        origin: ReconnectOrigin,
+    ) -> Result<ReconnectOutcome, MobileError> {
         let _reconnect_guard = self.reconnect_mutex.lock().await;
         let current = self.orchestrator.snapshot();
         let in_service_takeover = self.service_takeover_reconnecting.load(Ordering::Acquire);
         let in_network_reconnect = self.network_reconnecting.load(Ordering::Acquire);
         if self.closed_by_user.load(Ordering::Acquire)
             || self.session_closed_cancel.is_cancelled()
+            || (origin == ReconnectOrigin::NetworkAuto && in_service_takeover)
             || (current.phase.is_terminal() && !in_service_takeover && !in_network_reconnect)
         {
-            return Ok(());
+            return Ok(ReconnectOutcome::Skipped);
         }
         // 仅当新代次已处于正常推流态时才视为已恢复跳过；若已换代但仍非推流态，必须继续执行重连。
         if let Some(expected) = expected_gen
             && current.generation != expected
             && current.phase == SessionPhase::Streaming
         {
-            return Ok(());
+            return Ok(ReconnectOutcome::Skipped);
         }
         self.clear_service_takeover_deadline();
-        self.runtime
-            .lightweight_pool
-            .evict(&self.target_endpoint())
-            .await;
-        self.rpc_hub.fail_all("网络切换重连中，控制通道已重置");
-        let mut req = {
+        let (mut req, attempt_drop_gen) = {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
             guard.host_audio_mute.clear_pending();
             if let Some(old_cancel) = guard.pump_cancel.take() {
                 old_cancel.cancel();
             }
-            guard.connect_request.clone()
+            // 先标记正在替换 current.generation 再采样掉线代次，保证旧连接在 evict/解析期迟到的掉线被精确屏蔽。
+            guard.replacing_generation = Some(current.generation);
+            let drop_gen = self.transport_drop_generation.load(Ordering::SeqCst);
+            (guard.connect_request.clone(), drop_gen)
         };
+        let replacing_guard = ReplacingGenerationGuard {
+            session: self,
+            generation: current.generation,
+        };
+        self.runtime
+            .lightweight_pool
+            .evict(&self.target_endpoint())
+            .await;
+        self.rpc_hub.fail_all("网络切换重连中，控制通道已重置");
         self.reset_cursor_overlay_for_reconnect();
         if let Ok(refreshed_addr) = self
             .runtime
@@ -305,6 +361,7 @@ impl MobileRemoteSession {
                 .reconnect("mobile network switch", req, deadline)
                 .await?
         };
+        drop(replacing_guard);
 
         if self.closed_by_user.load(Ordering::Acquire) || self.session_closed_cancel.is_cancelled()
         {
@@ -317,7 +374,7 @@ impl MobileRemoteSession {
             {
                 old_cancel.cancel();
             }
-            return Ok(());
+            return Ok(ReconnectOutcome::Skipped);
         }
         if reconnected.phase.is_terminal() {
             if let Some(old_cancel) = self
@@ -333,7 +390,7 @@ impl MobileRemoteSession {
         }
 
         self.finish_reconnected_session(&reconnected).await;
-        Ok(())
+        Ok(ReconnectOutcome::Reconnected { attempt_drop_gen })
     }
 
     /// 统一收敛重连/服务接管成功后的收尾动作：更新流参数、重启三平面泵、同步或重挂自适应虚拟屏并推送快照。
@@ -407,6 +464,45 @@ impl MobileRemoteSession {
             .await;
         self.resync_window_fit_after_reconnect().await;
         self.emit_snapshot_changed();
+    }
+
+    /// 模拟指定连接代次的底层传输掉线（仅供外置回归测试构造拨号期掉线，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub async fn notify_transport_dropped_for_test(
+        self: &Arc<Self>,
+        dropped_gen: u64,
+        reason: &str,
+    ) {
+        self.on_transport_dropped(SessionGeneration(dropped_gen), reason)
+            .await;
+    }
+
+    /// 以 `ReconnectOrigin::NetworkAuto` 执行单次重连入口，返回是否实际完成重连（仅供外置回归测试验证锁内礼让，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub async fn run_network_auto_reconnect_once_for_test(
+        self: &Arc<Self>,
+        expected_gen: Option<u64>,
+    ) -> Result<bool, MobileError> {
+        let outcome = self
+            .trigger_network_reconnect_inner(
+                expected_gen.map(SessionGeneration),
+                ReconnectOrigin::NetworkAuto,
+            )
+            .await?;
+        Ok(matches!(outcome, ReconnectOutcome::Reconnected { .. }))
+    }
+
+    /// 获取重连串行锁（仅供外置回归测试构造等待锁期间的服务接管抢占，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub async fn lock_reconnect_mutex_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reconnect_mutex.lock().await
+    }
+
+    /// 设置服务接管重连中标志（仅供外置回归测试模拟接管状态切换，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub fn set_service_takeover_reconnecting_for_test(&self, active: bool) {
+        self.service_takeover_reconnecting
+            .store(active, Ordering::Release);
     }
 }
 

@@ -35,17 +35,13 @@ class NetworkChangeMonitor(
     private val lock = Any()
     private var debounceThread: HandlerThread? = null
     private var debounceHandler: Handler? = null
-    private val pendingDispatch = Runnable {
-        if (registered) {
-            onNetworkTopologyChanged()
-        }
-    }
-
-    @Volatile
-    private var registered = false
-
-    @Volatile
-    private var lastSignature: String = ""
+    private val state = NetworkChangeState(
+        lock = lock,
+        debounceDelayMs = DEBOUNCE_DELAY_MS,
+        schedule = { delayMs, action -> debounceHandler?.postDelayed(action, delayMs) },
+        cancel = { action -> debounceHandler?.removeCallbacks(action) },
+        onDispatch = onNetworkTopologyChanged,
+    )
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -76,12 +72,8 @@ class NetworkChangeMonitor(
         }
 
         override fun onLost(network: Network) {
-            _wifiConnected.value = queryWifiConnected()
-            // 仅标记当前网络已丢失并取消未发出的旧防抖任务，不在无网间隙盲目触发端点重绑；
-            // 一旦新网络（5G/Wi-Fi）就绪，紧随其后的 onAvailable / onLinkPropertiesChanged 会触发一次干净重绑。
-            synchronized(lock) {
-                lastSignature = "lost:${network.networkHandle}"
-                debounceHandler?.removeCallbacks(pendingDispatch)
+            if (state.onLost(network.networkHandle)) {
+                _wifiConnected.value = queryWifiConnected()
             }
         }
     }
@@ -91,18 +83,18 @@ class NetworkChangeMonitor(
      */
     fun start() {
         synchronized(lock) {
-            if (registered) return
+            if (state.isRegisteredLocked()) return
             val cm = connectivityManager ?: return
             val thread = HandlerThread("nndesk-net-monitor").apply { start() }
             val handler = Handler(thread.looper)
             debounceThread = thread
             debounceHandler = handler
-            registered = true
+            state.startLocked()
             runCatching {
                 cm.registerDefaultNetworkCallback(callback)
                 _wifiConnected.value = queryWifiConnected()
             }.onFailure {
-                registered = false
+                state.stopLocked()
                 debounceHandler = null
                 debounceThread = null
                 thread.quitSafely()
@@ -115,10 +107,8 @@ class NetworkChangeMonitor(
      */
     fun stop() {
         synchronized(lock) {
-            if (!registered) return
-            registered = false
-            lastSignature = ""
-            debounceHandler?.removeCallbacks(pendingDispatch)
+            if (!state.isRegisteredLocked()) return
+            state.stopLocked()
             debounceHandler = null
             debounceThread?.quitSafely()
             debounceThread = null
@@ -149,16 +139,9 @@ class NetworkChangeMonitor(
             .mapNotNull { it.hostAddress }
             .sorted()
             .joinToString(",")
-        _wifiConnected.value = hasWifi
-
         val signature = "${network.networkHandle}|w=$hasWifi|c=$hasCell|e=$hasEth|if=$iface|ip=$addrs"
-        synchronized(lock) {
-            val previous = lastSignature
-            lastSignature = signature
-            if (previous.isNotEmpty() && previous != signature) {
-                debounceHandler?.removeCallbacks(pendingDispatch)
-                debounceHandler?.postDelayed(pendingDispatch, DEBOUNCE_DELAY_MS)
-            }
+        if (state.onNetworkChanged(network.networkHandle, signature)) {
+            _wifiConnected.value = hasWifi
         }
     }
 
@@ -171,5 +154,112 @@ class NetworkChangeMonitor(
 
     companion object {
         private const val DEBOUNCE_DELAY_MS = 350L
+    }
+}
+
+/**
+ * 网络切换防抖与活跃网络归属状态机（纯 JVM 可测，不依赖 Android 框架线程或 Robolectric）。
+ *
+ * 设计原因：
+ * - 单锁同时保护 `registered`、`activeNetworkHandle`、`lastSignature` 与待发任务代次，
+ *   确保 `onAvailable(new)` 后迟到的 `onLost(old)` 绝不会覆盖新签名或取消已排队的防抖通知；
+ * - 执行回调前立即释放锁，避免外部 `onNetworkTopologyChanged` 内部重入 `stop()` 时死锁。
+ */
+internal class NetworkChangeState(
+    private val lock: Any = Any(),
+    private val debounceDelayMs: Long,
+    private val schedule: (delayMs: Long, action: Runnable) -> Unit,
+    private val cancel: (action: Runnable) -> Unit,
+    private val onDispatch: () -> Unit,
+) {
+    private var registered = false
+    private var activeNetworkHandle: Long? = null
+    private var lastSignature: String = ""
+    private var activeGeneration: Long = 0L
+    private var pendingGeneration: Long = 0L
+    private var pendingTask: Runnable? = null
+
+    fun start() {
+        synchronized(lock) { startLocked() }
+    }
+
+    fun startLocked() {
+        registered = true
+    }
+
+    fun stop() {
+        synchronized(lock) { stopLocked() }
+    }
+
+    fun stopLocked() {
+        registered = false
+        activeNetworkHandle = null
+        lastSignature = ""
+        cancelPendingLocked()
+    }
+
+    fun isRegisteredLocked(): Boolean = registered
+
+    fun isRegistered(): Boolean = synchronized(lock) { registered }
+
+    /**
+     * 处理新网络就绪或属性变化事件，更新当前活跃网络句柄并在签名变化时重置防抖窗口。
+     */
+    fun onNetworkChanged(networkHandle: Long, signature: String): Boolean {
+        synchronized(lock) {
+            if (!registered) return false
+            val previous = lastSignature
+            activeNetworkHandle = networkHandle
+            lastSignature = signature
+            if (previous.isNotEmpty() && previous != signature) {
+                schedulePendingLocked()
+            }
+            return true
+        }
+    }
+
+    /**
+     * 处理网络丢失事件：仅当丢失的是当前活跃网络（或尚无活跃记录）时才清理签名并取消待发防抖。
+     */
+    fun onLost(networkHandle: Long): Boolean {
+        synchronized(lock) {
+            if (!registered) return false
+            if (activeNetworkHandle != null && networkHandle != activeNetworkHandle) {
+                return false
+            }
+            activeNetworkHandle = null
+            lastSignature = "lost:$networkHandle"
+            cancelPendingLocked()
+            return true
+        }
+    }
+
+    private fun schedulePendingLocked() {
+        pendingTask?.let(cancel)
+        val gen = ++activeGeneration
+        pendingGeneration = gen
+        val task = Runnable { executeIfCurrent(gen) }
+        pendingTask = task
+        schedule(debounceDelayMs, task)
+    }
+
+    private fun cancelPendingLocked() {
+        pendingGeneration = ++activeGeneration
+        pendingTask?.let(cancel)
+        pendingTask = null
+    }
+
+    private fun executeIfCurrent(gen: Long) {
+        val shouldDispatch = synchronized(lock) {
+            if (!registered || pendingGeneration != gen) {
+                false
+            } else {
+                pendingTask = null
+                true
+            }
+        }
+        if (shouldDispatch) {
+            onDispatch()
+        }
     }
 }

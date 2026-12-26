@@ -454,4 +454,24 @@ impl MobileCoreRuntime {
         });
         out
     }
+
+    /// 返回传输枢纽当前端点热重绑代次（仅供生命周期诊断与外置回归测试观测，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub fn transport_endpoint_generation(&self) -> u64 {
+        self.transport_hub.endpoint_generation()
+    }
+
+    /// 返回后台单飞切网重绑任务是否仍在途（仅供外置回归测试等待稳态，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub fn is_network_change_in_flight(&self) -> bool {
+        self.network_change_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 立即执行一次端点热重绑而不派发 `spawn_network_auto_reconnect`（仅供外置回归测试验证代次推进，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub async fn rebind_transport_for_test(&self) -> Result<(), MobileError> {
+        let (policy, hint) = self.effective_relay_policy_and_hint();
+        Ok(self.transport_hub.force_rebind(policy, hint).await?)
+    }
 }

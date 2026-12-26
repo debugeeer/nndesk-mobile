@@ -11,7 +11,13 @@ use std::{
 
 use nndesk_domain::{SessionGeneration, SessionPhase};
 
-use crate::{error::MobileError, session::MobileRemoteSession};
+use crate::{
+    error::MobileError,
+    session::{
+        MobileRemoteSession,
+        reconnect::{ReconnectOrigin, ReconnectOutcome},
+    },
+};
 
 /// 网络切换/断流自动重连单飞 RAII 守卫：
 /// 确保后台重试协程无论正常返回、取消、被服务接管抢占还是 panic 退出，
@@ -41,8 +47,9 @@ impl Drop for NetworkAutoReconnectGuard {
 /// - 立即将对外快照切入非阻断 `MobileSessionPhase::Reconnecting`，避免 Wi-Fi ↔ 5G 切换间隙直接弹「连接未能建立」；
 /// - 采用递增退避重试 6 轮，并在每次退避等待中监听 `runtime.network_ready_notify`，
 ///   一旦新网络完成 `force_rebind` 即 0ms 提前唤醒重连；
-/// - 通过 `network_reconnect_epoch` + `SeqCst` 双重校验，防止在 `finish_reconnected_session` 期间
-///   到达的二次断流或新切网事件丢失；
+/// - 通过 `network_reconnect_epoch` + `SeqCst` 维护单飞工作协程归属与退避提前唤醒，
+///   仅以 `endpoint_generation` 或 `transport_drop_generation` 在本次拨号开始后是否推进判定是否需要再连一轮，
+///   彻底消除 `force_rebind` 并发通知导致的冗余二次重连；
 /// - 遭遇鉴权拒绝立即终止并上报，全部重试耗尽后再收敛至 `Failed` 终态。
 pub(crate) fn spawn_network_auto_reconnect(
     session: Arc<MobileRemoteSession>,
@@ -105,6 +112,8 @@ pub(crate) fn spawn_network_auto_reconnect(
             let mut last_err: Option<String> = None;
             let mut last_rebound_epoch =
                 session.runtime.network_rebound_epoch.load(Ordering::SeqCst);
+            let mut attempt_endpoint_gen = session.runtime.transport_hub.endpoint_generation();
+            let mut attempt_drop_gen = session.transport_drop_generation.load(Ordering::SeqCst);
             let mut recovered = false;
 
             for (idx, delay_ms) in RETRY_DELAYS_MS.into_iter().enumerate() {
@@ -148,8 +157,27 @@ pub(crate) fn spawn_network_auto_reconnect(
                 session.emit_snapshot_changed();
 
                 let expected = if idx == 0 { cycle_expected_gen } else { None };
-                match session.trigger_network_reconnect_inner(expected).await {
-                    Ok(()) => {
+                attempt_endpoint_gen = session.runtime.transport_hub.endpoint_generation();
+                attempt_drop_gen = session.transport_drop_generation.load(Ordering::SeqCst);
+                match session
+                    .trigger_network_reconnect_inner(expected, ReconnectOrigin::NetworkAuto)
+                    .await
+                {
+                    Ok(outcome) => {
+                        if session.closed_by_user.load(Ordering::Acquire)
+                            || session.session_closed_cancel.is_cancelled()
+                            || session
+                                .service_takeover_reconnecting
+                                .load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        if let ReconnectOutcome::Reconnected {
+                            attempt_drop_gen: effective_drop_gen,
+                        } = outcome
+                        {
+                            attempt_drop_gen = effective_drop_gen;
+                        }
                         recovered = true;
                         break;
                     }
@@ -177,16 +205,30 @@ pub(crate) fn spawn_network_auto_reconnect(
                 .store(0, Ordering::Release);
 
             if recovered {
+                // 必须在恢复快照推送前再次核对关闭与服务接管状态，避免关闭后回推陈旧 Streaming 快照。
+                if session.closed_by_user.load(Ordering::Acquire)
+                    || session.session_closed_cancel.is_cancelled()
+                    || session
+                        .service_takeover_reconnecting
+                        .load(Ordering::Acquire)
+                {
+                    return;
+                }
                 session.emit_snapshot_changed();
-                if session.network_reconnect_epoch.load(Ordering::SeqCst) == observed_epoch {
+                let needs_another_cycle = || {
+                    session.runtime.transport_hub.endpoint_generation() != attempt_endpoint_gen
+                        || session.transport_drop_generation.load(Ordering::SeqCst)
+                            != attempt_drop_gen
+                };
+                if !needs_another_cycle() {
                     guard.armed = false;
                     session
                         .network_reconnect_in_flight
                         .store(false, Ordering::SeqCst);
-                    if session.network_reconnect_epoch.load(Ordering::SeqCst) == observed_epoch {
+                    if !needs_another_cycle() {
                         return;
                     }
-                    // 释放单飞标志窗口内又有新断流/切网到来：尝试重新接管，避免尾部事件丢失。
+                    // 释放单飞标志窗口内又有新重绑/断流到来：尝试重新接管，避免尾部事件丢失。
                     if session
                         .network_reconnect_in_flight
                         .swap(true, Ordering::SeqCst)

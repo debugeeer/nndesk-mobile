@@ -16,7 +16,7 @@ use nndesk_application::{
     ShutdownDeadline, ViewerConnectRequest, ViewerSessionOrchestrator,
     ports::transport::PeerTransport,
 };
-use nndesk_domain::{EndpointIdentity, SessionPhase};
+use nndesk_domain::{EndpointIdentity, SessionGeneration, SessionPhase};
 use nndesk_protocol::{ControlMessage, ReliableInputEvent, RemotePowerAction};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -280,6 +280,8 @@ pub(crate) struct SessionUiMirrorState {
     pub(crate) auto_lock_on_disconnect: bool,
     pub(crate) connect_request: ViewerConnectRequest,
     pub(crate) pump_cancel: Option<CancellationToken>,
+    /// 正在被单飞重连替换的旧连接代次，避免重绑关闭旧连接产生的迟到掉线误触发二次重连。
+    pub(crate) replacing_generation: Option<SessionGeneration>,
     /// 远端主动发送 `SessionClosing { reason }` 或服务接管重连耗尽时保留的真实错误原因。
     pub(crate) remote_failure: Option<String>,
 }
@@ -597,6 +599,41 @@ impl MobileRemoteSession {
             .unwrap_or_else(|p| p.into_inner())
             .pump_cancel
             .clone()
+    }
+
+    /// 返回当前会话编排器的连接代次数值（供生命周期诊断与外置回归测试观测，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub fn connection_generation(&self) -> u64 {
+        self.orchestrator.snapshot().generation.0
+    }
+
+    /// 返回网络自动重连状态或单飞后台循环是否仍处于活跃态（仅供外置回归测试观测，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub fn is_network_reconnect_active(&self) -> bool {
+        self.network_reconnecting.load(Ordering::Acquire)
+            || self.network_reconnect_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// 返回高权限服务接管自动重连标志（仅供外置回归测试观测，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub fn is_service_takeover_reconnecting(&self) -> bool {
+        self.service_takeover_reconnecting.load(Ordering::Acquire)
+    }
+
+    /// 直接标记会话已由用户关闭并取消关闭与当前泵令牌，不主动发送快照（仅供外置回归测试模拟恢复期并发关闭，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub fn mark_closed_for_test(&self) {
+        self.closed_by_user.store(true, Ordering::Release);
+        self.session_closed_cancel.cancel();
+        if let Some(cancel) = self
+            .mirror
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pump_cancel
+            .take()
+        {
+            cancel.cancel();
+        }
     }
 
     /// 执行有界优雅断开全套清理：停硬解 -> 停输入泵与应答等待 -> 释放修饰键 -> 分离自适应虚拟屏 -> 可选自动锁屏 -> 关闭传输。

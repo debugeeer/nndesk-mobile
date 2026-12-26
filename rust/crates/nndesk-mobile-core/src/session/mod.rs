@@ -70,6 +70,7 @@ pub struct MobileRemoteSession {
     pub(crate) network_reconnecting: AtomicBool,
     pub(crate) network_reconnect_attempt: AtomicU32,
     pub(crate) network_reconnect_epoch: AtomicU64,
+    pub(crate) transport_drop_generation: AtomicU64,
     pub(crate) network_reconnect_in_flight: AtomicBool,
     pub(crate) reconnect_mutex: tokio::sync::Mutex<()>,
     /// 质量档位与 H.264 降级共用同一 profile 更新锁，避免后写覆盖先写。

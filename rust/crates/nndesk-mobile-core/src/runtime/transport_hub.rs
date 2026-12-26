@@ -5,7 +5,10 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -42,6 +45,7 @@ pub struct MobileTransportHub {
     secret_key: [u8; 32],
     local_id: EndpointIdentity,
     active_endpoint: RwLock<Arc<IrohTransportEndpoint>>,
+    endpoint_generation: AtomicU64,
     latest_probed_nat: Mutex<Option<NatTopologyKind>>,
     rebind_lock: AsyncMutex<()>,
     lan_discovery: AsyncMutex<Option<Arc<MdnsLanDiscovery>>>,
@@ -61,6 +65,7 @@ impl MobileTransportHub {
             secret_key,
             local_id,
             active_endpoint: RwLock::new(endpoint),
+            endpoint_generation: AtomicU64::new(0),
             latest_probed_nat: Mutex::new(None),
             rebind_lock: AsyncMutex::new(()),
             lan_discovery: AsyncMutex::new(None),
@@ -73,6 +78,14 @@ impl MobileTransportHub {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// 返回端点热重绑单调代次，仅在 `force_rebind` 完成 `active_endpoint` 替换后递增。
+    ///
+    /// 设计原因与约束：用 `SeqCst` 读取与重连循环退出判定配对，精确区分“旧端点拨号”与“新端点拨号”，
+    /// 避免把单飞合并的重复唤醒误判为拨号已过期。
+    pub fn endpoint_generation(&self) -> u64 {
+        self.endpoint_generation.load(Ordering::SeqCst)
     }
 
     /// 采样当前本机 `PeerAddress`（含直连 IP 与活跃中继 URL）。
@@ -145,7 +158,10 @@ impl MobileTransportHub {
                 .active_endpoint
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
-            std::mem::replace(&mut *slot, next)
+            let old = std::mem::replace(&mut *slot, next);
+            // 在同一写锁临界区内紧随端点替换推进代次，杜绝读线程已见新端点却仍读到旧代次的瞬态窗口。
+            self.endpoint_generation.fetch_add(1, Ordering::SeqCst);
+            old
         };
         *self
             .latest_probed_nat
