@@ -575,6 +575,9 @@ fun ProfileSettingsTabScreen(
             )
         }
 
+        // 4. 应用内版本检查与 APK 在线覆盖升级卡
+        AppUpdateCard()
+
         Text(
             text = "nnDesk Mobile v${BuildConfig.VERSION_NAME}",
             style = NnDeskTheme.typography.xs,

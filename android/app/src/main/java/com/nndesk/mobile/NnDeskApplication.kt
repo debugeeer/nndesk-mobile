@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Context
 import com.nndesk.mobile.bridge.AndroidConsoleBridge
 import com.nndesk.mobile.bridge.ConsoleBridge
+import com.nndesk.mobile.service.AppUpdateManager
 import com.nndesk.mobile.service.ClipboardBridge
 import com.nndesk.mobile.service.KeystoreMasterKeyProvider
 import com.nndesk.mobile.service.MulticastLockGuard
@@ -17,6 +18,9 @@ import com.nndesk.mobile.service.SafUriFileBridge
 class NnDeskApplication : Application() {
 
     lateinit var consoleBridge: ConsoleBridge
+        private set
+
+    lateinit var appUpdateManager: AppUpdateManager
         private set
 
     private var networkChangeMonitor: NetworkChangeMonitor? = null
@@ -44,6 +48,7 @@ class NnDeskApplication : Application() {
             safUriBridge = safUriBridge,
         )
         consoleBridge = runtimeBridge
+        appUpdateManager = AppUpdateManager(this)
 
         networkChangeMonitor = NetworkChangeMonitor(
             context = this,
