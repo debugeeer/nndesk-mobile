@@ -437,15 +437,20 @@ async fn handle_inbound_control(
     match msg {
         ControlMessage::P2pUpgradeSignal(msg) => transport.handle_p2p_upgrade_signal(msg),
         ControlMessage::DisplayTopology(displays) => {
-            let action = session.with_adaptive(|state| state.on_topology(&displays));
+            // 严格遵守 adaptive_op_lock -> mirror 锁序，并串行化拓扑状态迁移与后续切屏/重挂派发。
+            let op_guard = session.adaptive_op_lock.lock().await;
+            let op_gen = session.current_adaptive_op_generation();
+            let action = session.with_adaptive_armed(|state| state.on_topology(&displays));
             let _ = session.orchestrator.update_displays(generation, displays);
             if matches!(
                 action,
                 crate::session::adaptive::AdaptiveTopologyAction::SwitchTo(_)
-            ) {
+            ) && session.is_adaptive_op_current(op_gen)
+            {
                 session.media_engine.notify_display_switching();
             }
-            session.run_adaptive_topology_action(action).await;
+            session.run_adaptive_topology_action(action, op_gen).await;
+            drop(op_guard);
             session.emit_snapshot_changed();
             emit_active_cursor_snapshot(session, cursor_state);
         }
@@ -616,19 +621,27 @@ async fn handle_inbound_control(
             {
                 tracing::warn!("发送合并后的被控端静音请求失败：{err}");
             }
+            let mut adaptive_changed = false;
             if !accepted
                 && matches!(
                     action,
-                    SystemControlKind::VirtualDisplay | SystemControlKind::AttachVirtualDisplay
+                    SystemControlKind::VirtualDisplay
+                        | SystemControlKind::AttachVirtualDisplay
+                        | SystemControlKind::DetachVirtualDisplay
                 )
-                && session.with_adaptive(|state| state.on_attach_rejected())
             {
-                session.emit_snapshot_changed();
+                let _op_guard = session.adaptive_op_lock.lock().await;
+                adaptive_changed = match action {
+                    SystemControlKind::VirtualDisplay | SystemControlKind::AttachVirtualDisplay => {
+                        session.with_adaptive_armed(|state| state.on_attach_rejected())
+                    }
+                    SystemControlKind::DetachVirtualDisplay => {
+                        session.with_adaptive_armed(|state| state.on_detach_rejected())
+                    }
+                    _ => false,
+                };
             }
-            if !accepted
-                && action == SystemControlKind::DetachVirtualDisplay
-                && session.with_adaptive(|state| state.on_detach_rejected())
-            {
+            if adaptive_changed {
                 session.emit_snapshot_changed();
             }
             if is_service_takeover_ack(action, accepted, detail.as_deref()) {

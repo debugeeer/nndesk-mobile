@@ -319,7 +319,7 @@ internal fun DisplayManagementSection(
                     "自动创建贴合本机全面屏比例的无黑边专属桌面"
             },
             checked = uiState.phoneAspectVirtualDisplayEnabled,
-            enabled = uiState.capabilities.supportsVirtualDisplay && canMutate,
+            enabled = uiState.capabilities.supportsVirtualDisplay && canMutate && !uiState.phoneAspectVirtualDisplayPending,
             onCheckedChange = { enable ->
                 val (targetW, targetH, targetHz) = computeAdaptiveParams()
                 controller.setPhoneAspectVirtualDisplay(
@@ -340,7 +340,7 @@ internal fun DisplayManagementSection(
                 SelectableChipButton(
                     text = "扩展副屏",
                     selected = uiState.phoneAspectVirtualDisplayEnabled && !uiState.phoneAspectVirtualDisplayExclusive,
-                    enabled = canMutate,
+                    enabled = canMutate && !uiState.phoneAspectVirtualDisplayPending,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         val (targetW, targetH, targetHz) = computeAdaptiveParams()
@@ -360,7 +360,7 @@ internal fun DisplayManagementSection(
                         "独占超级屏（仅 Win）"
                     },
                     selected = uiState.phoneAspectVirtualDisplayEnabled && uiState.phoneAspectVirtualDisplayExclusive,
-                    enabled = canMutate,
+                    enabled = canMutate && !uiState.phoneAspectVirtualDisplayPending,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         val (targetW, targetH, targetHz) = computeAdaptiveParams()

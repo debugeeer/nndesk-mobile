@@ -651,6 +651,8 @@ impl MobileRemoteSession {
         self.media_engine.detach_surface();
         self.session_closed_cancel.cancel();
         self.rpc_hub.fail_all(reason);
+        // 推进操作代次而不阻塞等待 adaptive_op_lock，避免对端卡死时优雅断连被出站发送拖住。
+        self.next_adaptive_op_generation();
         let (maybe_cancel, maybe_vid, maybe_fit_restore, auto_lock) = {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
             let (vid, _) = guard.adaptive.disable();

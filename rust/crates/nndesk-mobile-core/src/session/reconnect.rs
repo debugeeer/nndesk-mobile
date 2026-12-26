@@ -138,6 +138,8 @@ impl MobileRemoteSession {
         self.media_engine.detach_surface();
         self.session_closed_cancel.cancel();
         self.rpc_hub.fail_all(&reason);
+        // 推进操作代次阻断在途自适应拓扑动作/回滚，不等待 adaptive_op_lock 以确保终态收敛及时。
+        self.next_adaptive_op_generation();
         let maybe_cancel = {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
             guard.adaptive.disable();
@@ -169,6 +171,8 @@ impl MobileRemoteSession {
         self.service_takeover_reconnecting
             .store(true, Ordering::Release);
         self.service_takeover_attempt.store(1, Ordering::Release);
+        // 断开旧宿主连接前推进操作代次，阻断在途自适应拓扑动作/回滚。
+        self.next_adaptive_op_generation();
         let maybe_cancel = {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
             guard.remote_failure = None;

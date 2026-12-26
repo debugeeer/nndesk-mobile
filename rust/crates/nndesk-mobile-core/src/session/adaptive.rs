@@ -5,7 +5,10 @@
 //!
 //! @author kongweiguang
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
 
 use nndesk_application::AUTO_VIRTUAL_DISPLAY_SLOT;
 use nndesk_domain::{DeviceOs, VirtualDisplayMode};
@@ -59,6 +62,10 @@ pub struct AdaptiveDisplayState {
     pub reattach_prev_request: Option<AdaptiveDisplayRequest>,
     /// 过渡态自动解锁截止时间，防止丢拓扑或无头主机导致过渡态永久锁死 UI。
     pub pending_deadline: Option<Instant>,
+    /// UI 过渡态定时器代次：每次进入或续期 pending 状态时递增，使过期定时器自动失效。
+    pub pending_generation: u64,
+    /// UI 过渡态是否已因 TTL 到期解锁；仅影响 `is_pending*()` 展示，保留底层 flags 以便迟到拓扑继续收敛。
+    pub pending_ui_expired: bool,
     pub resync_pending: bool,
     pub request: Option<AdaptiveDisplayRequest>,
     pub previous_physical_display_id: Option<u16>,
@@ -77,8 +84,53 @@ impl AdaptiveDisplayState {
 
     /// 指定时刻下是否处于等待被控端拓扑确认的过渡态（挂载中、两段式重挂中或退出独占恢复物理屏中）。
     pub fn is_pending_at(&self, now: Instant) -> bool {
-        (self.pending_attach || self.pending_restore_physical || self.pending_reattach.is_some())
+        !self.pending_ui_expired
+            && (self.pending_attach
+                || self.pending_restore_physical
+                || self.pending_reattach.is_some())
             && self.pending_deadline.is_none_or(|deadline| now < deadline)
+    }
+
+    /// 武装或续期 UI 过渡态截止时间，推进定时器代次并复位过期标志。
+    fn arm_pending_deadline(&mut self, ttl: Duration) -> u64 {
+        self.pending_generation = self.pending_generation.wrapping_add(1);
+        self.pending_ui_expired = false;
+        self.pending_deadline = Some(Instant::now() + ttl);
+        self.pending_generation
+    }
+
+    /// 清除 UI 过渡态截止时间并推进代次，确保先前在途的超时定时器醒来后失效。
+    fn clear_pending_deadline(&mut self) {
+        self.pending_generation = self.pending_generation.wrapping_add(1);
+        self.pending_ui_expired = false;
+        self.pending_deadline = None;
+    }
+
+    /// 仅解锁 UI 过渡态而不清除 `pending_attach` / `pending_reattach` / `pending_restore_physical`，
+    /// 使零拓扑事件下 UI 能按 TTL 恢复可操作，同时迟到拓扑仍能完成切换或重挂收敛。
+    pub fn expire_pending_ui(&mut self, generation: u64) -> bool {
+        if self.pending_generation != generation {
+            return false;
+        }
+        if !self.pending_attach && !self.pending_restore_physical && self.pending_reattach.is_none()
+        {
+            return false;
+        }
+        if self.pending_ui_expired && self.pending_deadline.is_none() {
+            return false;
+        }
+        self.pending_ui_expired = true;
+        self.pending_deadline = None;
+        true
+    }
+
+    /// 判定目标显示器是否对应当前活跃或独占在途（`slot 0`）的自适应虚拟屏。
+    pub fn matches_active_virtual_display(&self, display_id: u16) -> bool {
+        self.virtual_display_id == Some(display_id)
+            || (self.enabled
+                && self.exclusive
+                && self.virtual_display_id.is_none()
+                && display_id == u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT))
     }
 
     /// 是否处于等待被控端拓扑确认的过渡态（超过 TTL 自动解锁 UI）。
@@ -100,7 +152,7 @@ impl AdaptiveDisplayState {
         self.pending_restore_physical = false;
         self.pending_reattach = None;
         self.detaching_virtual_display_id = None;
-        self.pending_deadline = Some(Instant::now() + ADAPTIVE_PENDING_TTL);
+        self.arm_pending_deadline(ADAPTIVE_PENDING_TTL);
         self.resync_pending = false;
         self.request = Some(request);
         // 仅记录非虚拟的物理显示器作为恢复目标，避免从扩展虚拟屏切换至独占时误记旧虚拟屏 ID。
@@ -154,7 +206,7 @@ impl AdaptiveDisplayState {
                 displays.iter().filter(|d| !d.is_virtual).collect();
             if !physical.is_empty() {
                 self.pending_restore_physical = false;
-                self.pending_deadline = None;
+                self.clear_pending_deadline();
                 let preferred = self
                     .previous_physical_display_id
                     .take()
@@ -175,7 +227,7 @@ impl AdaptiveDisplayState {
                 .any(|d| d.is_virtual && d.id == u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT));
             if !exclusive_still_present {
                 self.pending_restore_physical = false;
-                self.pending_deadline = None;
+                self.clear_pending_deadline();
             }
             return AdaptiveTopologyAction::None;
         }
@@ -201,7 +253,7 @@ impl AdaptiveDisplayState {
             self.detaching_virtual_display_id = None;
             self.known_virtual_ids = virtual_ids;
             self.pending_attach = true;
-            self.pending_deadline = Some(Instant::now() + ADAPTIVE_PENDING_TTL);
+            self.arm_pending_deadline(ADAPTIVE_PENDING_TTL);
             return AdaptiveTopologyAction::Reattach(reattach_req);
         }
 
@@ -253,7 +305,7 @@ impl AdaptiveDisplayState {
             if let Some(found) = fresh {
                 self.virtual_display_id = Some(found);
                 self.pending_attach = false;
-                self.pending_deadline = None;
+                self.clear_pending_deadline();
                 self.resync_pending = false;
                 return AdaptiveTopologyAction::SwitchTo(found);
             }
@@ -270,14 +322,14 @@ impl AdaptiveDisplayState {
             return match self.request {
                 Some(req) => {
                     self.pending_attach = true;
-                    self.pending_deadline = Some(Instant::now() + ADAPTIVE_PENDING_TTL);
+                    self.arm_pending_deadline(ADAPTIVE_PENDING_TTL);
                     self.known_virtual_ids = virtual_ids;
                     AdaptiveTopologyAction::Reattach(req)
                 }
                 None => {
                     self.enabled = false;
                     self.exclusive = false;
-                    self.pending_deadline = None;
+                    self.clear_pending_deadline();
                     AdaptiveTopologyAction::None
                 }
             };
@@ -309,7 +361,7 @@ impl AdaptiveDisplayState {
         self.pending_restore_physical = false;
         self.pending_reattach = None;
         self.detaching_virtual_display_id = None;
-        self.pending_deadline = None;
+        self.clear_pending_deadline();
         self.resync_pending = false;
         self.request = None;
         self.known_virtual_ids.clear();
@@ -320,14 +372,14 @@ impl AdaptiveDisplayState {
     pub fn on_detach_rejected(&mut self) -> bool {
         if self.pending_restore_physical {
             self.pending_restore_physical = false;
-            self.pending_deadline = None;
+            self.clear_pending_deadline();
             return true;
         }
         if self.pending_reattach.is_some() {
             let prev_vid = self.detaching_virtual_display_id.take();
             self.pending_reattach = None;
             self.pending_attach = false;
-            self.pending_deadline = None;
+            self.clear_pending_deadline();
             self.exclusive = self.reattach_prev_exclusive;
             if self.reattach_prev_request.is_some() {
                 self.request = self.reattach_prev_request.take();
@@ -346,7 +398,7 @@ impl AdaptiveDisplayState {
             self.pending_attach = false;
             self.pending_reattach = None;
             self.detaching_virtual_display_id = None;
-            self.pending_deadline = None;
+            self.clear_pending_deadline();
             self.resync_pending = true;
         }
     }
@@ -364,7 +416,7 @@ impl AdaptiveDisplayState {
         self.virtual_display_id = None;
         self.known_virtual_ids.clear();
         self.pending_restore_physical = true;
-        self.pending_deadline = Some(Instant::now() + ADAPTIVE_PENDING_TTL);
+        self.arm_pending_deadline(ADAPTIVE_PENDING_TTL);
     }
 
     /// 关闭自适应（扩展模式或断开会话清理），返回 `(待拔除虚拟屏, 待切回原物理屏)`。
@@ -382,7 +434,7 @@ impl AdaptiveDisplayState {
         self.pending_attach = false;
         self.pending_restore_physical = false;
         self.pending_reattach = None;
-        self.pending_deadline = None;
+        self.clear_pending_deadline();
         self.resync_pending = false;
         self.request = None;
         self.known_virtual_ids.clear();
@@ -391,19 +443,16 @@ impl AdaptiveDisplayState {
 
     /// 手动移除的虚拟屏恰好是自适应屏时同步关闭自适应状态；若为独占屏则转入物理屏恢复等待。
     pub fn forget_if_matches(&mut self, display_id: u16) {
-        let matches_active = self.virtual_display_id == Some(display_id)
-            || (self.enabled
-                && self.exclusive
-                && self.virtual_display_id.is_none()
-                && display_id == u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT));
-        if matches_active {
+        if self.matches_active_virtual_display(display_id) {
             if self.exclusive {
                 self.mark_exclusive_detached_for_restore();
             } else {
                 self.enabled = false;
                 self.exclusive = false;
                 self.pending_attach = false;
-                self.pending_deadline = None;
+                self.pending_reattach = None;
+                self.detaching_virtual_display_id = None;
+                self.clear_pending_deadline();
                 self.virtual_display_id = None;
                 self.resync_pending = false;
                 self.request = None;
@@ -413,15 +462,85 @@ impl AdaptiveDisplayState {
 }
 
 impl MobileRemoteSession {
+    /// 推进自适应操作代次并返回新值，用于在 await 之后识别被新命令、重连或关机淘汰的动作。
+    pub(crate) fn next_adaptive_op_generation(&self) -> u64 {
+        self.adaptive_op_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// 读取当前自适应操作代次。
+    pub(crate) fn current_adaptive_op_generation(&self) -> u64 {
+        self.adaptive_op_generation.load(Ordering::Acquire)
+    }
+
+    /// 确认会话仍活跃且操作代次未被后续命令、重连或关机覆盖。
+    pub(crate) fn is_adaptive_op_current(&self, op_gen: u64) -> bool {
+        !self.closed_by_user.load(Ordering::Acquire)
+            && !self.session_closed_cancel.is_cancelled()
+            && self.adaptive_op_generation.load(Ordering::Acquire) == op_gen
+    }
+
+    /// 覆盖当前会话的自适应过渡态 UI 解锁超时时长（仅供外置回归测试缩短等待，不导出至 UniFFI）。
+    #[doc(hidden)]
+    pub fn set_adaptive_pending_ttl_for_test(&self, ttl: Duration) {
+        let nanos = ttl.as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.adaptive_pending_ttl_nanos
+            .store(nanos, Ordering::Release);
+    }
+
+    /// 手动移除指定虚拟屏：先在操作锁内判定并预置独占恢复意图，再发送 detach，失败则按代次回滚。
+    ///
+    /// 设计原因：快局域网下被控端可能在 `detach_virtual_display` 的写入完成前就回传物理屏恢复拓扑；
+    /// 配合 `pumps.rs` 共享 `adaptive_op_lock`，预置意图可保证物理屏恢复绝不丢切回。
+    pub(crate) async fn remove_virtual_display_inner(
+        self: &Arc<Self>,
+        target: u16,
+    ) -> Result<(), MobileError> {
+        let op_guard = self.adaptive_op_lock.lock().await;
+        let op_gen = self.next_adaptive_op_generation();
+        let staged_prev = self.with_adaptive_armed(|state| {
+            if state.exclusive && state.matches_active_virtual_display(target) {
+                let snapshot = state.clone();
+                state.mark_exclusive_detached_for_restore();
+                Some(snapshot)
+            } else {
+                None
+            }
+        });
+        if staged_prev.is_some() {
+            self.emit_snapshot_changed();
+        }
+        if let Err(err) = self.orchestrator.detach_virtual_display(target).await {
+            let had_staged = staged_prev.is_some();
+            if let Some(prev_state) = staged_prev {
+                self.rollback_adaptive_if_current(op_gen, prev_state);
+            }
+            drop(op_guard);
+            if had_staged {
+                self.emit_snapshot_changed();
+            }
+            return Err(err.into());
+        }
+        if staged_prev.is_none() {
+            self.with_adaptive_armed(|state| state.forget_if_matches(target));
+        }
+        drop(op_guard);
+        self.emit_snapshot_changed();
+        Ok(())
+    }
+
     /// 一键开关自适应虚拟屏（支持扩展副屏与 Windows 独占超级屏）的内部实现。
     pub(crate) async fn apply_adaptive_display_inner(
-        &self,
+        self: &Arc<Self>,
         enabled: bool,
         exclusive: bool,
         phone_width_px: i32,
         phone_height_px: i32,
         refresh_hz: i32,
     ) -> Result<(), MobileError> {
+        let op_guard = self.adaptive_op_lock.lock().await;
+        let op_gen = self.next_adaptive_op_generation();
         if enabled {
             let snap = self.orchestrator.snapshot();
             if exclusive {
@@ -465,18 +584,19 @@ impl MobileRemoteSession {
             }
 
             // 若已在两段式重挂等待卸载中（如折叠屏连续快速开合），直接更新目标参数，等旧屏卸载完直接按最新目标重挂。
-            let updated_inflight_reattach = self.with_adaptive(|state| {
+            let updated_inflight_reattach = self.with_adaptive_armed(|state| {
                 if state.pending_reattach.is_some() {
                     state.exclusive = exclusive;
                     state.request = Some(request);
                     state.pending_reattach = Some(request);
-                    state.pending_deadline = Some(Instant::now() + ADAPTIVE_PENDING_TTL);
+                    state.arm_pending_deadline(ADAPTIVE_PENDING_TTL);
                     true
                 } else {
                     false
                 }
             });
             if updated_inflight_reattach {
+                drop(op_guard);
                 self.emit_snapshot_changed();
                 return Ok(());
             }
@@ -499,31 +619,36 @@ impl MobileRemoteSession {
             });
             if let Some(vid) = prev_vid_to_detach {
                 // 必须在 await detach 之前武装 begin_reattach，避免快局域网下宿主机提前回传新拓扑造成丢唤醒。
-                let prev_state = self.with_adaptive(|state| {
+                let prev_state = self.with_adaptive_armed(|state| {
                     let snapshot = state.clone();
                     state.begin_reattach(vid, request, snap.active_display_id, &snap.displays);
                     snapshot
                 });
                 self.emit_snapshot_changed();
                 if let Err(err) = self.orchestrator.detach_virtual_display(vid).await {
-                    self.with_adaptive(|state| *state = prev_state);
+                    self.rollback_adaptive_if_current(op_gen, prev_state);
+                    drop(op_guard);
                     self.emit_snapshot_changed();
                     return Err(err.into());
                 }
                 return Ok(());
             }
 
-            self.with_adaptive(|state| {
+            self.with_adaptive_armed(|state| {
                 state.begin_request(request, snap.active_display_id, &snap.displays);
             });
             self.emit_snapshot_changed();
             if let Err(err) = self.send_adaptive_attach(request).await {
-                self.with_adaptive(|state| state.on_attach_rejected());
+                if self.is_adaptive_op_current(op_gen) {
+                    self.with_adaptive_armed(|state| state.on_attach_rejected());
+                }
+                drop(op_guard);
                 self.emit_snapshot_changed();
                 return Err(err);
             }
+            return Ok(());
         } else {
-            let already_detaching = self.with_adaptive(|state| {
+            let already_detaching = self.with_adaptive_armed(|state| {
                 if state.pending_reattach.is_some() {
                     let was_exclusive = state.exclusive
                         || state.detaching_virtual_display_id
@@ -539,6 +664,7 @@ impl MobileRemoteSession {
                 }
             });
             if already_detaching {
+                drop(op_guard);
                 self.emit_snapshot_changed();
                 return Ok(());
             }
@@ -554,12 +680,23 @@ impl MobileRemoteSession {
                 }
             });
             if let Some(vid) = exclusive_detach_vid {
-                // 独占模式退出必须采用反向顺序：先 detach 等待物理屏拓扑恢复后再自动切回，
-                // 绝不向离线物理屏发送 switch_display；若 detach 失败则保留状态允许用户重试。
-                self.orchestrator.detach_virtual_display(vid).await?;
-                self.with_adaptive(AdaptiveDisplayState::mark_exclusive_detached_for_restore);
+                // 独占模式退出必须先预置物理屏恢复意图再 await detach，
+                // 绝不向离线物理屏发 switch_display，也不让快拓扑在写入返回前丢失切回；失败则按代次回滚。
+                let prev_state = self.with_adaptive_armed(|state| {
+                    let snapshot = state.clone();
+                    state.mark_exclusive_detached_for_restore();
+                    snapshot
+                });
+                self.emit_snapshot_changed();
+                if let Err(err) = self.orchestrator.detach_virtual_display(vid).await {
+                    self.rollback_adaptive_if_current(op_gen, prev_state);
+                    drop(op_guard);
+                    self.emit_snapshot_changed();
+                    return Err(err.into());
+                }
             } else {
-                let (maybe_vid, maybe_prev) = self.with_adaptive(AdaptiveDisplayState::disable);
+                let (maybe_vid, maybe_prev) =
+                    self.with_adaptive_armed(AdaptiveDisplayState::disable);
                 if let Some(prev) = maybe_prev {
                     self.media_engine.notify_display_switching();
                     let _ = self.orchestrator.switch_display(prev).await;
@@ -569,12 +706,21 @@ impl MobileRemoteSession {
                 }
             }
         }
+        drop(op_guard);
         self.emit_snapshot_changed();
         Ok(())
     }
 
     /// 执行状态机给出的拓扑动作；切屏前必须先让解码器进入等待新流 IDR 状态。
-    pub(crate) async fn run_adaptive_topology_action(&self, action: AdaptiveTopologyAction) {
+    /// 调用方须持有 `adaptive_op_lock`，并在释放锁后再调用 `emit_snapshot_changed`。
+    pub(crate) async fn run_adaptive_topology_action(
+        self: &Arc<Self>,
+        action: AdaptiveTopologyAction,
+        op_gen: u64,
+    ) {
+        if !self.is_adaptive_op_current(op_gen) {
+            return;
+        }
         match action {
             AdaptiveTopologyAction::None => {}
             AdaptiveTopologyAction::SwitchTo(vid) => {
@@ -582,17 +728,23 @@ impl MobileRemoteSession {
                 let _ = self.orchestrator.switch_display(vid).await;
             }
             AdaptiveTopologyAction::Reattach(request) => {
-                if self.send_adaptive_attach(request).await.is_err() {
-                    self.with_adaptive(|state| state.on_attach_rejected());
+                if self.send_adaptive_attach(request).await.is_err()
+                    && self.is_adaptive_op_current(op_gen)
+                {
+                    self.with_adaptive_armed(|state| state.on_attach_rejected());
                 }
-                self.emit_snapshot_changed();
             }
         }
     }
 
     /// 重连或服务接管成功后：先用重连快照里的拓扑立即同步，拓扑尚未到达时留给控制泵处理。
-    pub(crate) async fn resync_adaptive_after_reconnect(&self, displays: &[DisplayDescriptor]) {
-        let action = self.with_adaptive(|state| {
+    pub(crate) async fn resync_adaptive_after_reconnect(
+        self: &Arc<Self>,
+        displays: &[DisplayDescriptor],
+    ) {
+        let _op_guard = self.adaptive_op_lock.lock().await;
+        let op_gen = self.next_adaptive_op_generation();
+        let action = self.with_adaptive_armed(|state| {
             state.arm_resync();
             if (state.resync_pending || state.pending_restore_physical) && !displays.is_empty() {
                 state.on_topology(displays)
@@ -600,13 +752,100 @@ impl MobileRemoteSession {
                 AdaptiveTopologyAction::None
             }
         });
-        self.run_adaptive_topology_action(action).await;
+        self.run_adaptive_topology_action(action, op_gen).await;
     }
 
     /// 在镜像状态锁内操作自适应状态机（闭包内禁止跨 await 与回调宿主）。
     pub(crate) fn with_adaptive<R>(&self, f: impl FnOnce(&mut AdaptiveDisplayState) -> R) -> R {
         let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
         f(&mut guard.adaptive)
+    }
+
+    /// 在镜像状态锁内操作自适应状态机；若武装或续期了 `pending_deadline`，在锁外自动拉起 UI 解锁定时器。
+    pub(crate) fn with_adaptive_armed<R>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut AdaptiveDisplayState) -> R,
+    ) -> R {
+        let ttl = Duration::from_nanos(self.adaptive_pending_ttl_nanos.load(Ordering::Acquire));
+        let (result, timer_to_spawn) = {
+            let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+            let prev_gen = guard.adaptive.pending_generation;
+            let result = f(&mut guard.adaptive);
+            let timer = if guard.adaptive.pending_generation != prev_gen
+                && guard.adaptive.pending_deadline.is_some()
+            {
+                if ttl != ADAPTIVE_PENDING_TTL {
+                    guard.adaptive.pending_deadline = Some(Instant::now() + ttl);
+                }
+                Some((guard.adaptive.pending_generation, ttl))
+            } else {
+                None
+            };
+            (result, timer)
+        };
+        if let Some((pending_gen, ttl)) = timer_to_spawn {
+            self.spawn_adaptive_pending_timer(pending_gen, ttl);
+        }
+        result
+    }
+
+    /// 仅在操作代次仍有效时回滚预置状态；推进 `pending_generation` 使失败操作的定时器失效，
+    /// 若恢复后的旧状态仍处于未过期 pending，则按剩余时长重新武装定时器。
+    fn rollback_adaptive_if_current(
+        self: &Arc<Self>,
+        op_gen: u64,
+        mut prev_state: AdaptiveDisplayState,
+    ) {
+        if !self.is_adaptive_op_current(op_gen) {
+            return;
+        }
+        let rearm = self.with_adaptive(|state| {
+            let next_gen = state.pending_generation.wrapping_add(1);
+            let still_pending = !prev_state.pending_ui_expired
+                && (prev_state.pending_attach
+                    || prev_state.pending_restore_physical
+                    || prev_state.pending_reattach.is_some());
+            prev_state.pending_generation = next_gen;
+            let remaining = still_pending.then(|| {
+                prev_state
+                    .pending_deadline
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or(ADAPTIVE_PENDING_TTL)
+            });
+            *state = prev_state;
+            remaining.map(|ttl| (next_gen, ttl))
+        });
+        if let Some((pending_gen, ttl)) = rearm {
+            self.spawn_adaptive_pending_timer(pending_gen, ttl);
+        }
+    }
+
+    /// 拉起受会话关闭令牌取消的过渡态 UI 解锁定时器：仅持有 `Weak<MobileRemoteSession>`，
+    /// 确保未显式 `disconnect` 就释放会话时 `Drop` 不会被定时器延长；到期后严格按
+    /// `adaptive_op_lock -> mirror` 校验代次，仅解锁 UI 并保留底层 pending flags 供迟到拓扑收敛。
+    fn spawn_adaptive_pending_timer(self: &Arc<Self>, pending_gen: u64, ttl: Duration) {
+        let session = Arc::downgrade(self);
+        let cancel = self.session_closed_cancel.clone();
+        self.runtime.tokio_rt.handle().spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(ttl) => {}
+            }
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            let op_guard = session.adaptive_op_lock.lock().await;
+            if session.closed_by_user.load(Ordering::Acquire)
+                || session.session_closed_cancel.is_cancelled()
+            {
+                return;
+            }
+            let expired = session.with_adaptive(|state| state.expire_pending_ui(pending_gen));
+            drop(op_guard);
+            if expired {
+                session.emit_snapshot_changed();
+            }
+        });
     }
 
     /// 按扩展/独占模式发送挂载请求：扩展用自动槽位允许并存，独占固定使用 `slot = 0`。

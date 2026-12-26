@@ -425,6 +425,20 @@ fn exclusive_adaptive_virtual_display_handles_headless_ttl_inflight_and_mode_swi
     assert!(ttl_state.on_detach_rejected());
     assert!(!ttl_state.pending_restore_physical && !ttl_state.is_pending());
 
+    // 2b. expire_pending_ui 仅解锁 UI，保留 pending_restore_physical 供迟到物理屏拓扑收敛，并拒绝过期代次。
+    let mut ui_expire = AdaptiveDisplayState::with_previous_display(Some(1));
+    ui_expire.mark_exclusive_detached_for_restore();
+    let pending_gen = ui_expire.pending_generation;
+    assert!(!ui_expire.expire_pending_ui(pending_gen.wrapping_add(1)));
+    assert!(ui_expire.is_pending());
+    assert!(ui_expire.expire_pending_ui(pending_gen));
+    assert!(!ui_expire.is_pending() && ui_expire.pending_restore_physical);
+    assert_eq!(
+        ui_expire.on_topology(&[make_display(1, false)]),
+        AdaptiveTopologyAction::SwitchTo(1)
+    );
+    assert!(!ui_expire.pending_restore_physical && !ui_expire.pending_ui_expired);
+
     // 3. 在途独占挂载期间（virtual_display_id 仍为 None），forget_if_matches(0) 与 disable() 均必须识别 slot 0。
     let req_excl = AdaptiveDisplayRequest {
         width: 1920,

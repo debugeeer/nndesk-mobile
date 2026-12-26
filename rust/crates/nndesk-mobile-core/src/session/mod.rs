@@ -79,6 +79,12 @@ pub struct MobileRemoteSession {
     pub(crate) pending_video_recovery: Mutex<Option<PendingVideoRecovery>>,
     /// 底层 mute 发送串行化；用户意图由 mirror 中的单飞 tracker 合并，快速点击不会被发送锁阻塞。
     pub(crate) host_audio_mute_send_mutex: tokio::sync::Mutex<()>,
+    /// 串行化自适应虚拟屏控制操作、拓扑结算与超时解锁；严格遵守 `adaptive_op_lock -> mirror` 加锁顺序。
+    pub(crate) adaptive_op_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 自适应虚拟屏操作代次：每次用户指令、重连 resync 或会话终止时递增，阻断过期异步动作与回滚。
+    pub(crate) adaptive_op_generation: AtomicU64,
+    /// 自适应过渡态 UI 自动解锁超时（纳秒），生产默认 `ADAPTIVE_PENDING_TTL`，仅测试可调短。
+    pub(crate) adaptive_pending_ttl_nanos: AtomicU64,
     pub(crate) mirror: Mutex<SessionUiMirrorState>,
     pub(crate) input_tx: mpsc::UnboundedSender<NonBlockingInputCmd>,
     pub(crate) telemetry_rtt: Mutex<telemetry::SharedTelemetryRttState>,
@@ -264,10 +270,7 @@ impl MobileRemoteSession {
         self.runtime
             .spawn_on_tokio(async move {
                 let target = display_id.max(0) as u16;
-                s.orchestrator.detach_virtual_display(target).await?;
-                s.with_adaptive(|state| state.forget_if_matches(target));
-                s.emit_snapshot_changed();
-                Ok(())
+                s.remove_virtual_display_inner(target).await
             })
             .await
     }

@@ -262,6 +262,11 @@ impl MobileRemoteSession {
             profile_update_mutex: tokio::sync::Mutex::new(()),
             pending_video_recovery: std::sync::Mutex::new(None),
             host_audio_mute_send_mutex: tokio::sync::Mutex::new(()),
+            adaptive_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            adaptive_op_generation: std::sync::atomic::AtomicU64::new(0),
+            adaptive_pending_ttl_nanos: std::sync::atomic::AtomicU64::new(
+                crate::session::adaptive::ADAPTIVE_PENDING_TTL.as_nanos() as u64,
+            ),
             mirror: std::sync::Mutex::new(SessionUiMirrorState {
                 interaction_mode: if crate::types::is_full_control(snap.access_mode) {
                     req.initial_interaction_mode
