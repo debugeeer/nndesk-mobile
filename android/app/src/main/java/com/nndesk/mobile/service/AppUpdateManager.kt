@@ -16,7 +16,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -59,12 +58,22 @@ sealed interface AppUpdateUiState {
 }
 
 /**
- * 可测试的网络连接打开器抽象，生产环境默认执行严格 HTTPS 白名单 + 手动重定向校验。
+ * 可测试的原始单跳网络连接打开器抽象，所有调用仍必须经过生产环境的 HTTPS 白名单与手动重定向循环。
  */
 internal fun interface UpdateHttpConnectionOpener {
     @Throws(IOException::class)
-    fun open(url: String, acceptHeader: String): HttpURLConnection
+    fun open(url: String): HttpURLConnection
 }
+
+/**
+ * 安装拉起时在 `operationLock` 内捕获的校验快照，用于在锁外调用系统界面失败后安全判定是否仍可回写错误态。
+ */
+private data class InstallLaunchContext(
+    val opId: Long,
+    val expectedState: AppUpdateUiState.ReadyToInstall,
+    val apkFile: File,
+    val needsPermission: Boolean,
+)
 
 /**
  * Android 应用内检查更新、流式下载、SHA-256 完整性校验与系统安装器拉起管理器（应用级单例）。
@@ -72,8 +81,8 @@ internal fun interface UpdateHttpConnectionOpener {
  * 安全与稳定性约束：
  * - 所有网络请求及重定向跳点强制校验 `https://`、标准 443 端口与可信 GitHub 域名白名单；
  * - 流式下载设置 256 MiB 硬上限并校验 `Content-Length`，防异常或截断响应；
- * - 强制要求 `SHA256SUMS.txt` 存在且摘要一致（Fail-Closed），缺失或不匹配立即删除临时文件并阻断安装；
- * - 单飞操作由 `operationLock` + 单调 `activeOpId` 保护，取消时立刻 `disconnect()` 中断阻塞 I/O；
+ * - 先拉取并校验 `SHA256SUMS.txt` 合法摘要再下载 APK（Fail-Closed & Fail-Fast），摘要不匹配立即删除临时文件并阻断安装；
+ * - 单飞操作与 `activeConnection` 归属均由 `operationLock` + 单调 `activeOpId` 严格保护，取消时在锁外安全 `disconnect()` 中断阻塞 I/O；
  * - 通过已配置的 `${packageName}.fileprovider` 生成 `content://` URI 调起系统安装器覆盖升级。
  */
 class AppUpdateManager internal constructor(
@@ -82,7 +91,7 @@ class AppUpdateManager internal constructor(
     private val supportedAbisProvider: () -> List<String>,
     private val canRequestPackageInstallsProvider: () -> Boolean,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val connectionOpener: UpdateHttpConnectionOpener? = null,
+    private val connectionOpener: UpdateHttpConnectionOpener = DEFAULT_CONNECTION_OPENER,
 ) {
     constructor(appContext: Context) : this(
         cacheDirProvider = { appContext.cacheDir },
@@ -97,7 +106,8 @@ class AppUpdateManager internal constructor(
 
     private val operationLock = Any()
     private val activeOpId = AtomicLong(0L)
-    private val activeConnection = AtomicReference<HttpURLConnection?>(null)
+    // 所有读写必须持有 operationLock，从类型层面消除绕过锁覆写或误清活动连接的风险。
+    private var activeConnection: HttpURLConnection? = null
     private var activeJob: Job? = null
 
     private val initCleanupJob: Job = scope.launch {
@@ -114,6 +124,7 @@ class AppUpdateManager internal constructor(
      * 检查 GitHub Releases 最新稳定版（单飞防重入）。
      */
     fun checkForUpdate() {
+        var displacedConn: HttpURLConnection? = null
         val opId = synchronized(operationLock) {
             val current = _state.value
             if (current is AppUpdateUiState.Checking ||
@@ -122,15 +133,17 @@ class AppUpdateManager internal constructor(
             ) {
                 return
             }
-            cancelActiveOperationLocked()
+            displacedConn = cancelActiveOperationLocked()
             val nextId = activeOpId.incrementAndGet()
             _state.value = AppUpdateUiState.Checking
             nextId
         }
+        displacedConn?.let(::disconnectQuietly)
 
         val job = scope.launch {
             try {
                 val json = fetchTextWithTrustedRedirects(
+                    opId = opId,
                     url = AppUpdateChecker.RELEASES_API_URL,
                     acceptHeader = "application/vnd.github+json",
                     maxBytes = MAX_METADATA_BYTES,
@@ -165,9 +178,11 @@ class AppUpdateManager internal constructor(
     }
 
     /**
-     * 下载指定 Release 的 APK 到缓存目录并强制校验 SHA-256（Fail-Closed），校验通过后进入可安装态。
+     * 下载指定 Release 的 APK 到缓存目录并强制校验 SHA-256（Fail-Closed）。
+     * 先拉取并确认 `SHA256SUMS.txt` 含有目标 APK 的合法 64 位摘要，避免缺失校验信息时仍耗费流量下载安装包。
      */
     fun downloadUpdate(release: AppReleaseInfo) {
+        var displacedConn: HttpURLConnection? = null
         val opId = synchronized(operationLock) {
             val current = _state.value
             if (current is AppUpdateUiState.Checking ||
@@ -176,7 +191,7 @@ class AppUpdateManager internal constructor(
             ) {
                 return
             }
-            cancelActiveOperationLocked()
+            displacedConn = cancelActiveOperationLocked()
             val nextId = activeOpId.incrementAndGet()
             _state.value = AppUpdateUiState.Downloading(
                 release = release,
@@ -185,13 +200,14 @@ class AppUpdateManager internal constructor(
             )
             nextId
         }
+        displacedConn?.let(::disconnectQuietly)
 
         val job = scope.launch {
             // 等待冷启动清理完成并在同锁下安全准备目标目录，杜绝清理竞态误删在途文件。
             initCleanupJob.join()
             currentCoroutineContext().ensureActive()
 
-            val updatesDir = File(cacheDirProvider(), UPDATES_DIR_NAME).apply { mkdirs() }
+            val updatesDir = File(cacheDirProvider(), UPDATES_DIR_NAME)
             val safeName = AppUpdateChecker.sanitizeApkFileName(release.apkName)
             val partFile = File(updatesDir, "$safeName.op$opId.part")
             val finalFile = File(updatesDir, safeName)
@@ -201,8 +217,21 @@ class AppUpdateManager internal constructor(
                     throw IOException("该版本缺少 SHA256SUMS.txt 校验文件，已中止应用内安装，请使用浏览器前往 Release 页核验下载")
                 }
 
+                // 在创建目录或发起 APK 流式下载前先完成 SHA256SUMS.txt 拉取与条目校验，确保失败时不留存任何临时文件。
+                val sumsText = fetchTextWithTrustedRedirects(
+                    opId = opId,
+                    url = release.sha256SumsUrl,
+                    acceptHeader = "text/plain, */*;q=0.8",
+                    maxBytes = MAX_METADATA_BYTES,
+                )
+                currentCoroutineContext().ensureActive()
+
+                val expected = AppUpdateChecker.parseSha256Sums(sumsText, release.apkName)
+                    ?: throw IOException("SHA256SUMS.txt 中未找到 ${release.apkName} 的校验摘要，已中止安装")
+
                 synchronized(operationLock) {
                     if (activeOpId.get() != opId) return@launch
+                    updatesDir.mkdirs()
                     cleanupStaleUpdateFilesLocked(excludeNames = setOf(partFile.name))
                 }
 
@@ -215,15 +244,6 @@ class AppUpdateManager internal constructor(
                 publishIfActive(opId, AppUpdateUiState.Verifying(release))
                 currentCoroutineContext().ensureActive()
 
-                val sumsText = fetchTextWithTrustedRedirects(
-                    url = release.sha256SumsUrl,
-                    acceptHeader = "text/plain",
-                    maxBytes = MAX_METADATA_BYTES,
-                )
-                currentCoroutineContext().ensureActive()
-
-                val expected = AppUpdateChecker.parseSha256Sums(sumsText, release.apkName)
-                    ?: throw IOException("SHA256SUMS.txt 中未找到 ${release.apkName} 的校验摘要，已中止安装")
                 if (!expected.equals(actualSha256, ignoreCase = true)) {
                     throw IOException("安装包 SHA-256 校验不匹配，已中止安装以保障安全")
                 }
@@ -269,6 +289,7 @@ class AppUpdateManager internal constructor(
      * 取消进行中的下载或校验，立即中断底层网络连接并回到可下载状态。
      */
     fun cancelDownload() {
+        var displacedConn: HttpURLConnection? = null
         synchronized(operationLock) {
             val current = _state.value
             val release = when (current) {
@@ -277,9 +298,10 @@ class AppUpdateManager internal constructor(
                 else -> return
             }
             activeOpId.incrementAndGet()
-            cancelActiveOperationLocked()
+            displacedConn = cancelActiveOperationLocked()
             _state.value = AppUpdateUiState.Available(release)
         }
+        displacedConn?.let(::disconnectQuietly)
     }
 
     /**
@@ -297,39 +319,53 @@ class AppUpdateManager internal constructor(
 
     /**
      * 调起系统安装器安装已校验通过的 APK；若尚未授予「允许安装未知应用」权限，先引导跳转系统授权页。
+     * 状态校验与切换在 `operationLock` 内原子完成，调用 `startActivity` 前释放锁避免死锁，异常回写前复核快照防止覆盖并发操作状态。
      */
     fun installDownloadedApk(context: Context): Boolean {
-        val ready = _state.value as? AppUpdateUiState.ReadyToInstall ?: return false
-        val apkFile = File(ready.apkPath)
-        if (!apkFile.isFile) {
-            _state.value = AppUpdateUiState.Error(
-                message = "安装包缓存已被系统清理，请重新下载",
-                releasePageUrl = ready.release.htmlUrl,
+        val launch = synchronized(operationLock) {
+            val opId = activeOpId.get()
+            val ready = _state.value as? AppUpdateUiState.ReadyToInstall ?: return false
+            val apkFile = File(ready.apkPath)
+            if (!apkFile.isFile) {
+                _state.value = AppUpdateUiState.Error(
+                    message = "安装包缓存已被系统清理，请重新下载",
+                    releasePageUrl = ready.release.htmlUrl,
+                )
+                return false
+            }
+
+            val needsPerm = !canRequestPackageInstallsProvider()
+            val nextState = ready.copy(needsUnknownSourcesPermission = needsPerm)
+            _state.value = nextState
+            InstallLaunchContext(
+                opId = opId,
+                expectedState = nextState,
+                apkFile = apkFile,
+                needsPermission = needsPerm,
             )
-            return false
         }
 
-        if (!context.packageManager.canRequestPackageInstalls()) {
-            _state.value = ready.copy(needsUnknownSourcesPermission = true)
+        if (launch.needsPermission) {
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
             runCatching { context.startActivity(permIntent) }.onFailure { err ->
-                _state.value = AppUpdateUiState.Error(
+                publishInstallFailureIfEligible(
+                    launch = launch,
                     message = "无法打开系统「允许安装未知应用」设置页：${err.message ?: "请手动前往系统设置开启或用浏览器安装"}",
-                    releasePageUrl = ready.release.htmlUrl,
                 )
             }
             return false
         }
 
-        _state.value = ready.copy(needsUnknownSourcesPermission = false)
         return runCatching {
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
-                apkFile,
+                launch.apkFile,
             )
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, APK_MIME_TYPE)
@@ -339,9 +375,9 @@ class AppUpdateManager internal constructor(
             context.startActivity(installIntent)
             true
         }.onFailure { err ->
-            _state.value = AppUpdateUiState.Error(
+            publishInstallFailureIfEligible(
+                launch = launch,
                 message = "无法调起系统安装器：${err.message ?: "请用浏览器下载安装"}",
-                releasePageUrl = ready.release.htmlUrl,
             )
         }.getOrDefault(false)
     }
@@ -367,10 +403,73 @@ class AppUpdateManager internal constructor(
         }
     }
 
-    private fun cancelActiveOperationLocked() {
+    /**
+     * 取消并摘除当前活动任务与连接句柄，返回待断开的连接供调用方在锁外释放，避免阻塞取消入口。
+     */
+    private fun cancelActiveOperationLocked(): HttpURLConnection? {
         activeJob?.cancel()
         activeJob = null
-        runCatching { activeConnection.getAndSet(null)?.disconnect() }
+        val displaced = activeConnection
+        activeConnection = null
+        return displaced
+    }
+
+    /**
+     * 在 `operationLock` 下原子登记活动连接；若 `opId` 已过期则立刻在锁外断开并抛出取消异常，绝不覆写新操作句柄。
+     */
+    private fun claimActiveConnection(opId: Long, conn: HttpURLConnection) {
+        val stale = synchronized(operationLock) {
+            if (activeOpId.get() == opId) {
+                activeConnection = conn
+                false
+            } else {
+                true
+            }
+        }
+        if (stale) {
+            disconnectQuietly(conn)
+            throw CancellationException("更新操作已取消或被新请求替代")
+        }
+    }
+
+    /**
+     * 仅在活动句柄仍指向 [conn] 时清空 `activeConnection`，防止过期任务收尾误清后续新操作的连接。
+     */
+    private fun releaseActiveConnection(conn: HttpURLConnection) {
+        synchronized(operationLock) {
+            if (activeConnection === conn) {
+                activeConnection = null
+            }
+        }
+        disconnectQuietly(conn)
+    }
+
+    private fun isOpActive(opId: Long): Boolean = synchronized(operationLock) {
+        activeOpId.get() == opId
+    }
+
+    private fun ensureOpActive(opId: Long) {
+        if (!isOpActive(opId)) {
+            throw CancellationException("更新操作已取消或被新请求替代")
+        }
+    }
+
+    private fun disconnectQuietly(conn: HttpURLConnection) {
+        runCatching { conn.disconnect() }
+    }
+
+    private fun publishInstallFailureIfEligible(
+        launch: InstallLaunchContext,
+        message: String,
+    ) {
+        synchronized(operationLock) {
+            if (activeOpId.get() == launch.opId && _state.value == launch.expectedState) {
+                _state.value = AppUpdateUiState.Error(
+                    message = message,
+                    releasePageUrl = launch.expectedState.release.htmlUrl,
+                )
+            }
+        }
     }
 
     private fun publishIfActive(opId: Long, nextState: AppUpdateUiState) {
@@ -381,16 +480,20 @@ class AppUpdateManager internal constructor(
         }
     }
 
+    /**
+     * 显式发送 `Accept-Encoding: identity`，保证 `Content-Length`、下载进度与校验字节数均对应原始 APK 数据。
+     */
     private suspend fun downloadApkAndComputeSha256(
         opId: Long,
         release: AppReleaseInfo,
         partFile: File,
     ): String {
         val conn = openTrustedConnection(
+            opId = opId,
             initialUrl = release.apkDownloadUrl,
             acceptHeader = "application/octet-stream",
+            extraHeaders = mapOf("Accept-Encoding" to "identity"),
         )
-        activeConnection.set(conn)
         try {
             val responseLength = conn.contentLengthLong
             val contentLength = responseLength.takeIf { it > 0L }
@@ -443,18 +546,21 @@ class AppUpdateManager internal constructor(
             }
             return digest.digest().joinToString("") { "%02x".format(it) }
         } finally {
-            activeConnection.compareAndSet(conn, null)
-            conn.disconnect()
+            releaseActiveConnection(conn)
         }
     }
 
     private suspend fun fetchTextWithTrustedRedirects(
+        opId: Long,
         url: String,
         acceptHeader: String,
         maxBytes: Int,
     ): String {
-        val conn = openTrustedConnection(initialUrl = url, acceptHeader = acceptHeader)
-        activeConnection.set(conn)
+        val conn = openTrustedConnection(
+            opId = opId,
+            initialUrl = url,
+            acceptHeader = acceptHeader,
+        )
         try {
             val buf = ByteArray(8 * 1024)
             val out = ByteArrayOutputStream()
@@ -471,75 +577,66 @@ class AppUpdateManager internal constructor(
             }
             return out.toString(Charsets.UTF_8.name())
         } finally {
-            activeConnection.compareAndSet(conn, null)
-            conn.disconnect()
+            releaseActiveConnection(conn)
         }
     }
 
     /**
-     * 手动处理 HTTPS 重定向（最多 5 跳），每一跳均强制校验可信 GitHub 域名并禁止降级为 HTTP。
+     * 手动处理 HTTPS 重定向（最多 5 跳），每一跳均强制校验可信 GitHub 域名、禁止降级为 HTTP，并通过 `claimActiveConnection` 保证取消可中断在途跳点。
      */
-    private suspend fun openTrustedConnection(
+    internal suspend fun openTrustedConnection(
+        opId: Long,
         initialUrl: String,
         acceptHeader: String,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): HttpURLConnection {
-        val customOpener = connectionOpener
-        if (customOpener != null) {
-            currentCoroutineContext().ensureActive()
-            val conn = customOpener.open(initialUrl, acceptHeader)
-            activeConnection.set(conn)
-            val code = try {
-                conn.responseCode
-            } catch (e: Exception) {
-                activeConnection.compareAndSet(conn, null)
-                conn.disconnect()
-                throw e
-            }
-            if (code in 200..299) {
-                return conn
-            }
-            val rateRemaining = conn.getHeaderField("X-RateLimit-Remaining")
-            activeConnection.compareAndSet(conn, null)
-            conn.disconnect()
-            throw IOException(formatHttpStatusError(code, rateRemaining))
-        }
-
         var currentUrl = initialUrl
         repeat(MAX_REDIRECTS + 1) {
             currentCoroutineContext().ensureActive()
+            ensureOpActive(opId)
             if (!AppUpdateChecker.isTrustedReleaseUrl(currentUrl)) {
                 throw IOException("拒绝访问非受信任的更新地址")
             }
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                requestMethod = "GET"
-                setRequestProperty("Accept", acceptHeader)
-                setRequestProperty("User-Agent", "nnDesk-Mobile/${currentVersionProvider()} (Android)")
+            val rawConn = connectionOpener.open(currentUrl)
+            val conn = try {
+                rawConn.apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    requestMethod = "GET"
+                    setRequestProperty("Accept", acceptHeader)
+                    setRequestProperty("User-Agent", "nnDesk-Mobile/${currentVersionProvider()} (Android)")
+                    extraHeaders.forEach { (key, value) -> setRequestProperty(key, value) }
+                }
+            } catch (e: Exception) {
+                disconnectQuietly(rawConn)
+                throw e
             }
-            activeConnection.set(conn)
+            claimActiveConnection(opId, conn)
             val code = try {
                 conn.responseCode
             } catch (e: Exception) {
-                activeConnection.compareAndSet(conn, null)
-                conn.disconnect()
+                releaseActiveConnection(conn)
                 throw e
             }
             if (code in REDIRECT_STATUS_CODES) {
                 val location = conn.getHeaderField("Location")?.trim().orEmpty()
-                activeConnection.compareAndSet(conn, null)
-                conn.disconnect()
+                releaseActiveConnection(conn)
+                ensureOpActive(opId)
                 if (location.isEmpty()) {
                     throw IOException("更新服务返回了空的重定向地址")
                 }
-                currentUrl = URL(URL(currentUrl), location).toString()
+                currentUrl = runCatching { URL(URL(currentUrl), location).toString() }
+                    .getOrElse { throw IOException("更新服务返回了无效的重定向地址") }
             } else if (code in 200..299) {
+                if (!isOpActive(opId)) {
+                    releaseActiveConnection(conn)
+                    throw CancellationException("更新操作已取消或被新请求替代")
+                }
                 return conn
             } else {
                 val rateRemaining = conn.getHeaderField("X-RateLimit-Remaining")
-                activeConnection.compareAndSet(conn, null)
-                conn.disconnect()
+                releaseActiveConnection(conn)
                 throw IOException(formatHttpStatusError(code, rateRemaining))
             }
         }
@@ -580,5 +677,8 @@ class AppUpdateManager internal constructor(
         private const val MAX_APK_BYTES = 256L * 1024L * 1024L // 256 MiB
         private const val PROGRESS_THROTTLE_MS = 120L
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+        private val DEFAULT_CONNECTION_OPENER = UpdateHttpConnectionOpener { url ->
+            URL(url).openConnection() as HttpURLConnection
+        }
     }
 }

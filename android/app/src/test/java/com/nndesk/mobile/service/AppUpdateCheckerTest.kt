@@ -1,14 +1,21 @@
 // @author kongweiguang
 package com.nndesk.mobile.service
 
+import android.content.Context
+import android.content.Intent
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -18,7 +25,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import org.mockito.ArgumentMatchers.nullable
+import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.verify
+import org.mockito.Mockito.`when`
 
 /**
  * 覆盖 Android 应用内在线更新核心校验与状态机逻辑的 JVM 单元测试：
@@ -27,7 +41,9 @@ import org.junit.Test
  * 3. `SHA256SUMS.txt` 摘要解析与非法行拦截；
  * 4. GitHub Releases JSON 解析与草稿版过滤；
  * 5. 可信 HTTPS 域名白名单（含 `userInfo` 与非 443 端口拦截）及超长文件名路径穿越防护；
- * 6. `AppUpdateManager` Fail-Closed 校验（缺失校验文件 / 摘要不匹配）、正常下载落盘、权限刷新与 HTTP 403 限流提示。
+ * 6. `AppUpdateManager` Fail-Closed / Fail-Fast 校验、请求头（`Accept`、`Accept-Encoding: identity`）、权限刷新与 HTTP 403 限流提示；
+ * 7. 生产重定向循环（跨跳非可信域名、HTTPS->HTTP 降级、超过 5 跳与合法可信重定向）；
+ * 8. 并发下过期 `opId` 连接归属防护与 `installDownloadedApk` 状态守卫。
  */
 class AppUpdateCheckerTest {
 
@@ -176,7 +192,7 @@ class AppUpdateCheckerTest {
                 supportedAbisProvider = { listOf("arm64-v8a") },
                 canRequestPackageInstallsProvider = { true },
                 ioDispatcher = Dispatchers.IO,
-                connectionOpener = { url, _ ->
+                connectionOpener = { url ->
                     when (url) {
                         apkUrl -> FakeHttpURLConnection(url, 200, apkBytes)
                         sumsUrl -> FakeHttpURLConnection(url, 200, "$wrongHash  app-arm64-v8a.apk\n".toByteArray())
@@ -227,6 +243,8 @@ class AppUpdateCheckerTest {
             val apkUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/app-arm64-v8a.apk"
             val sumsUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/SHA256SUMS.txt"
             val permGranted = AtomicBoolean(false)
+            val requestOrder = Collections.synchronizedList(mutableListOf<String>())
+            val openedConnections = Collections.synchronizedMap(mutableMapOf<String, FakeHttpURLConnection>())
 
             val manager = AppUpdateManager(
                 cacheDirProvider = { tempCache },
@@ -234,8 +252,9 @@ class AppUpdateCheckerTest {
                 supportedAbisProvider = { listOf("arm64-v8a") },
                 canRequestPackageInstallsProvider = { permGranted.get() },
                 ioDispatcher = Dispatchers.IO,
-                connectionOpener = { url, _ ->
-                    when (url) {
+                connectionOpener = { url ->
+                    requestOrder.add(url)
+                    val conn = when (url) {
                         AppUpdateChecker.RELEASES_API_URL -> FakeHttpURLConnection(
                             url,
                             403,
@@ -246,6 +265,8 @@ class AppUpdateCheckerTest {
                         sumsUrl -> FakeHttpURLConnection(url, 200, "$goodHash  app-arm64-v8a.apk\n".toByteArray())
                         else -> FakeHttpURLConnection(url, 404, ByteArray(0))
                     }
+                    openedConnections[url] = conn
+                    conn
                 },
             )
 
@@ -257,6 +278,7 @@ class AppUpdateCheckerTest {
             assertTrue(rateErr.message.contains("访问频率受限"))
 
             // 2. 正常下载 + SHA-256 校验通过 -> ReadyToInstall -> 授权返回刷新权限状态
+            requestOrder.clear()
             val release = AppReleaseInfo(
                 tagName = "v0.1.24",
                 version = "0.1.24",
@@ -274,6 +296,9 @@ class AppUpdateCheckerTest {
             assertTrue(ready.sha256Verified)
             assertTrue(ready.needsUnknownSourcesPermission)
             assertTrue(File(ready.apkPath).isFile)
+            assertEquals(listOf(sumsUrl, apkUrl), requestOrder.toList())
+            assertEquals("text/plain, */*;q=0.8", openedConnections[sumsUrl]?.capturedRequestHeaders?.get("Accept"))
+            assertEquals("identity", openedConnections[apkUrl]?.capturedRequestHeaders?.get("Accept-Encoding"))
 
             permGranted.set(true)
             manager.refreshInstallPermissionStatus()
@@ -284,19 +309,457 @@ class AppUpdateCheckerTest {
         }
     }
 
+    @Test
+    fun `openTrustedConnection blocks untrusted redirect host and HTTPS to HTTP downgrade`() = runBlocking {
+        val tempCache = Files.createTempDirectory("nndesk-upd-redirect-block").toFile()
+        try {
+            val startUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/app.apk"
+            val untrustedHost = "https://evil.example/app.apk"
+            val downgradedHttp = "http://objects.githubusercontent.com/app.apk"
+
+            // (a) 跨跳重定向到非可信域名必须在发起下一跳连接前被阻断
+            val untrustedAttempts = mutableListOf<String>()
+            val untrustedHop = FakeHttpURLConnection(
+                rawUrl = startUrl,
+                statusCode = 302,
+                body = ByteArray(0),
+                headers = mapOf("Location" to untrustedHost),
+            )
+            val untrustedManager = AppUpdateManager(
+                cacheDirProvider = { tempCache },
+                currentVersionProvider = { "0.1.23" },
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                canRequestPackageInstallsProvider = { true },
+                ioDispatcher = Dispatchers.IO,
+                connectionOpener = { url ->
+                    untrustedAttempts.add(url)
+                    untrustedHop
+                },
+            )
+            try {
+                untrustedManager.openTrustedConnection(0L, startUrl, "application/octet-stream")
+                fail("expected untrusted redirect host to be rejected")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("非受信任"))
+            }
+            assertEquals(listOf(startUrl), untrustedAttempts)
+            assertTrue(untrustedHop.disconnected.get())
+
+            // (b) HTTPS -> HTTP 降级重定向必须在发起下一跳连接前被阻断
+            val downgradeAttempts = mutableListOf<String>()
+            val downgradeHop = FakeHttpURLConnection(
+                rawUrl = startUrl,
+                statusCode = 307,
+                body = ByteArray(0),
+                headers = mapOf("Location" to downgradedHttp),
+            )
+            val downgradeManager = AppUpdateManager(
+                cacheDirProvider = { tempCache },
+                currentVersionProvider = { "0.1.23" },
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                canRequestPackageInstallsProvider = { true },
+                ioDispatcher = Dispatchers.IO,
+                connectionOpener = { url ->
+                    downgradeAttempts.add(url)
+                    downgradeHop
+                },
+            )
+            try {
+                downgradeManager.openTrustedConnection(0L, startUrl, "application/octet-stream")
+                fail("expected HTTPS -> HTTP downgrade redirect to be rejected")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("非受信任"))
+            }
+            assertEquals(listOf(startUrl), downgradeAttempts)
+            assertTrue(downgradeHop.disconnected.get())
+        } finally {
+            tempCache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `openTrustedConnection rejects more than 5 redirects and allows valid trusted HTTPS redirect`() = runBlocking {
+        val tempCache = Files.createTempDirectory("nndesk-upd-redirect-hops").toFile()
+        try {
+            // (c) 超过 5 跳重定向应被拒绝（总计允许 6 次请求即最多 5 次重定向）
+            val tooManyAttempts = mutableListOf<String>()
+            val tooManyConnections = mutableListOf<FakeHttpURLConnection>()
+            val loopStart = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/hop0.apk"
+            val tooManyManager = AppUpdateManager(
+                cacheDirProvider = { tempCache },
+                currentVersionProvider = { "0.1.23" },
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                canRequestPackageInstallsProvider = { true },
+                ioDispatcher = Dispatchers.IO,
+                connectionOpener = { url ->
+                    tooManyAttempts.add(url)
+                    val nextHop = tooManyAttempts.size
+                    FakeHttpURLConnection(
+                        rawUrl = url,
+                        statusCode = 302,
+                        body = ByteArray(0),
+                        headers = mapOf(
+                            "Location" to "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/hop$nextHop.apk",
+                        ),
+                    ).also(tooManyConnections::add)
+                },
+            )
+            try {
+                tooManyManager.openTrustedConnection(0L, loopStart, "application/octet-stream")
+                fail("expected >5 redirects to be rejected")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("重定向次数过多"))
+            }
+            assertEquals(6, tooManyAttempts.size)
+            assertTrue(tooManyConnections.all { it.disconnected.get() })
+
+            // (d) 合法可信 HTTPS 重定向（恰好 5 跳边界且跨可信 GitHub 域名 + 请求头透传）应成功返回最终连接并释放所有中间跳点
+            val validHops = listOf(
+                "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/app.apk",
+                "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/hop1.apk",
+                "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/hop2.apk",
+                "https://github-releases.githubusercontent.com/hop3.apk",
+                "https://release-assets.githubusercontent.com/hop4.apk",
+                "https://objects.githubusercontent.com/github-production-release-asset/app.apk",
+            )
+            val validConnections = mutableListOf<FakeHttpURLConnection>()
+            val validManager = AppUpdateManager(
+                cacheDirProvider = { tempCache },
+                currentVersionProvider = { "0.1.23" },
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                canRequestPackageInstallsProvider = { true },
+                ioDispatcher = Dispatchers.IO,
+                connectionOpener = { url ->
+                    val idx = validHops.indexOf(url)
+                    assertTrue("unexpected redirect URL: $url", idx >= 0)
+                    val conn = if (idx < validHops.lastIndex) {
+                        FakeHttpURLConnection(
+                            rawUrl = url,
+                            statusCode = 302,
+                            body = ByteArray(0),
+                            headers = mapOf("Location" to validHops[idx + 1]),
+                        )
+                    } else {
+                        FakeHttpURLConnection(rawUrl = url, statusCode = 200, body = "ok".toByteArray())
+                    }
+                    validConnections.add(conn)
+                    conn
+                },
+            )
+            val finalConn = validManager.openTrustedConnection(
+                opId = 0L,
+                initialUrl = validHops.first(),
+                acceptHeader = "application/octet-stream",
+                extraHeaders = mapOf("Accept-Encoding" to "identity"),
+            )
+            try {
+                assertEquals(validHops.last(), finalConn.url.toString())
+                assertEquals(validHops.size, validConnections.size)
+                assertTrue(
+                    "all intermediate redirect hops must be disconnected",
+                    validConnections.dropLast(1).all { it.disconnected.get() },
+                )
+                assertFalse("returned final connection must remain open", validConnections.last().disconnected.get())
+                assertEquals("identity", validConnections.last().capturedRequestHeaders["Accept-Encoding"])
+                assertEquals("application/octet-stream", validConnections.last().capturedRequestHeaders["Accept"])
+            } finally {
+                finalConn.disconnect()
+            }
+        } finally {
+            tempCache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `downloadUpdate fails fast on unavailable or invalid SHA256SUMS before requesting APK`() = runBlocking {
+        val apkUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/app-arm64-v8a.apk"
+        val sumsUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/SHA256SUMS.txt"
+        val baseRelease = AppReleaseInfo(
+            tagName = "v0.1.24",
+            version = "0.1.24",
+            releaseNotes = "",
+            htmlUrl = AppUpdateChecker.RELEASES_PAGE_URL,
+            apkName = "app-arm64-v8a.apk",
+            apkDownloadUrl = apkUrl,
+            apkSizeBytes = 1024L,
+            sha256SumsUrl = sumsUrl,
+        )
+
+        val cases = listOf(
+            Triple("missing-url", baseRelease.copy(sha256SumsUrl = null), FakeHttpURLConnection(sumsUrl, 404, ByteArray(0))),
+            Triple("http-404", baseRelease, FakeHttpURLConnection(sumsUrl, 404, ByteArray(0))),
+            Triple("missing-entry", baseRelease, FakeHttpURLConnection(sumsUrl, 200, "${"a".repeat(64)}  other.apk\n".toByteArray())),
+            Triple("malformed-entry", baseRelease, FakeHttpURLConnection(sumsUrl, 200, "not-a-sha256  app-arm64-v8a.apk\n".toByteArray())),
+        )
+
+        for ((label, release, sumsConn) in cases) {
+            val tempCache = Files.createTempDirectory("nndesk-upd-failfast-$label").toFile()
+            try {
+                val requestedUrls = Collections.synchronizedList(mutableListOf<String>())
+                val manager = AppUpdateManager(
+                    cacheDirProvider = { tempCache },
+                    currentVersionProvider = { "0.1.23" },
+                    supportedAbisProvider = { listOf("arm64-v8a") },
+                    canRequestPackageInstallsProvider = { true },
+                    ioDispatcher = Dispatchers.IO,
+                    connectionOpener = { url ->
+                        requestedUrls.add(url)
+                        if (url == sumsUrl) sumsConn else FakeHttpURLConnection(url, 200, "should-not-download".toByteArray())
+                    },
+                )
+
+                manager.downloadUpdate(release)
+                withTimeout(5_000L) {
+                    manager.state.first { it is AppUpdateUiState.Error }
+                }
+                assertFalse("APK URL must never be requested for case $label", requestedUrls.contains(apkUrl))
+                if (release.sha256SumsUrl != null) {
+                    assertEquals(listOf(sumsUrl), requestedUrls.toList())
+                    assertEquals("text/plain, */*;q=0.8", sumsConn.capturedRequestHeaders["Accept"])
+                } else {
+                    assertTrue(requestedUrls.isEmpty())
+                }
+                val updatesDir = File(tempCache, "updates")
+                assertFalse("no updates dir or partial file should be created for case $label", updatesDir.exists())
+            } finally {
+                tempCache.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun `stale opId connection is disconnected immediately without overwriting active connection`() = runBlocking {
+        val tempCache = Files.createTempDirectory("nndesk-upd-stale-op").toFile()
+        try {
+            val apkBytes = "valid-apk-payload".toByteArray()
+            val goodHash = MessageDigest.getInstance("SHA-256")
+                .digest(apkBytes)
+                .joinToString("") { "%02x".format(it) }
+            val apkUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/app-arm64-v8a.apk"
+            val sumsUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/SHA256SUMS.txt"
+            val release = AppReleaseInfo(
+                tagName = "v0.1.24",
+                version = "0.1.24",
+                releaseNotes = "",
+                htmlUrl = AppUpdateChecker.RELEASES_PAGE_URL,
+                apkName = "app-arm64-v8a.apk",
+                apkDownloadUrl = apkUrl,
+                apkSizeBytes = apkBytes.size.toLong(),
+                sha256SumsUrl = sumsUrl,
+            )
+
+            val op1InOpen = CountDownLatch(1)
+            val releaseOp1 = CountDownLatch(1)
+            val staleDisconnected = CountDownLatch(1)
+            val op2InApkBody = CountDownLatch(1)
+            val releaseOp2 = CountDownLatch(1)
+            val sumsAttempt = AtomicInteger(0)
+
+            val staleConn = FakeHttpURLConnection(
+                rawUrl = sumsUrl,
+                statusCode = 200,
+                body = "$goodHash  app-arm64-v8a.apk\n".toByteArray(),
+                onDisconnect = { staleDisconnected.countDown() },
+            )
+            val op2SumsConn = FakeHttpURLConnection(
+                rawUrl = sumsUrl,
+                statusCode = 200,
+                body = "$goodHash  app-arm64-v8a.apk\n".toByteArray(),
+            )
+            val op2ApkConn = FakeHttpURLConnection(
+                rawUrl = apkUrl,
+                statusCode = 200,
+                body = apkBytes,
+                onReadBody = {
+                    op2InApkBody.countDown()
+                    releaseOp2.await(5L, TimeUnit.SECONDS)
+                },
+            )
+
+            val manager = AppUpdateManager(
+                cacheDirProvider = { tempCache },
+                currentVersionProvider = { "0.1.23" },
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                canRequestPackageInstallsProvider = { true },
+                ioDispatcher = Dispatchers.IO,
+                connectionOpener = { url ->
+                    if (url == sumsUrl) {
+                        if (sumsAttempt.incrementAndGet() == 1) {
+                            op1InOpen.countDown()
+                            releaseOp1.await(5L, TimeUnit.SECONDS)
+                            staleConn
+                        } else {
+                            op2SumsConn
+                        }
+                    } else {
+                        op2ApkConn
+                    }
+                },
+            )
+
+            try {
+                // 让 op1 卡在 open() 内部，随后取消并启动 op2 直至 op2 持有 activeConnection 正在读取 APK。
+                manager.downloadUpdate(release)
+                assertTrue(op1InOpen.await(5L, TimeUnit.SECONDS))
+                manager.cancelDownload()
+
+                manager.downloadUpdate(release)
+                assertTrue(op2InApkBody.await(5L, TimeUnit.SECONDS))
+                assertFalse(op2ApkConn.disconnected.get())
+
+                // 放行 op1 返回旧连接：claimActiveConnection 必须立即断开旧连接并抛 CancellationException。
+                releaseOp1.countDown()
+                assertTrue(staleDisconnected.await(5L, TimeUnit.SECONDS))
+                assertEquals(1, staleConn.disconnectCalls.get())
+                assertEquals(0, staleConn.responseCodeCalls.get())
+                assertFalse("stale op must never disconnect op2 connection", op2ApkConn.disconnected.get())
+                assertTrue("stale op must never clobber op2 state", manager.state.value is AppUpdateUiState.Downloading)
+
+                // 取消 op2 时必须仍能命中 activeConnection === op2ApkConn 并断开，证明未被旧连接覆盖或误清。
+                manager.cancelDownload()
+                assertTrue(op2ApkConn.disconnected.get())
+                assertTrue(manager.state.value is AppUpdateUiState.Available)
+            } finally {
+                releaseOp1.countDown()
+                releaseOp2.countDown()
+            }
+        } finally {
+            tempCache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `installDownloadedApk guards state transitions and never clobbers concurrent Checking`() = runBlocking {
+        val tempCache = Files.createTempDirectory("nndesk-upd-install-guard").toFile()
+        try {
+            val apkBytes = "valid-apk-for-install-guard".toByteArray()
+            val goodHash = MessageDigest.getInstance("SHA-256")
+                .digest(apkBytes)
+                .joinToString("") { "%02x".format(it) }
+            val apkUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/app-arm64-v8a.apk"
+            val sumsUrl = "https://github.com/kongweiguang/nndesk-mobile/releases/download/v0.1.24/SHA256SUMS.txt"
+            val release = AppReleaseInfo(
+                tagName = "v0.1.24",
+                version = "0.1.24",
+                releaseNotes = "",
+                htmlUrl = AppUpdateChecker.RELEASES_PAGE_URL,
+                apkName = "app-arm64-v8a.apk",
+                apkDownloadUrl = apkUrl,
+                apkSizeBytes = apkBytes.size.toLong(),
+                sha256SumsUrl = sumsUrl,
+            )
+
+            val checkInOpen = CountDownLatch(1)
+            val releaseCheck = CountDownLatch(1)
+            val manager = AppUpdateManager(
+                cacheDirProvider = { tempCache },
+                currentVersionProvider = { "0.1.23" },
+                supportedAbisProvider = { listOf("arm64-v8a") },
+                canRequestPackageInstallsProvider = { false },
+                ioDispatcher = Dispatchers.IO,
+                connectionOpener = { url ->
+                    when (url) {
+                        sumsUrl -> FakeHttpURLConnection(url, 200, "$goodHash  app-arm64-v8a.apk\n".toByteArray())
+                        apkUrl -> FakeHttpURLConnection(url, 200, apkBytes)
+                        AppUpdateChecker.RELEASES_API_URL -> {
+                            checkInOpen.countDown()
+                            releaseCheck.await(5L, TimeUnit.SECONDS)
+                            FakeHttpURLConnection(url, 200, "{}".toByteArray())
+                        }
+                        else -> FakeHttpURLConnection(url, 404, ByteArray(0))
+                    }
+                },
+            )
+
+            try {
+                // 先进入 ReadyToInstall（needsUnknownSourcesPermission = true）
+                manager.downloadUpdate(release)
+                withTimeout(5_000L) {
+                    manager.state.first { it is AppUpdateUiState.ReadyToInstall }
+                }
+
+                // 1. 若在 startActivity 期间并发启动了 checkForUpdate() 并抛错，回写错误态前必须让位给 Checking。
+                val concurrentContext = mock(Context::class.java)
+                `when`(concurrentContext.packageName).thenReturn("com.nndesk.mobile")
+                doAnswer {
+                    manager.checkForUpdate()
+                    throw IllegalStateException("settings unavailable")
+                }.`when`(concurrentContext).startActivity(nullable(Intent::class.java))
+
+                assertFalse(manager.installDownloadedApk(concurrentContext))
+                assertTrue(checkInOpen.await(5L, TimeUnit.SECONDS))
+                assertEquals(AppUpdateUiState.Checking, manager.state.value)
+
+                // 2. 处于 Checking 状态时直接调用 installDownloadedApk 必须返回 false 且不调起 startActivity。
+                val idleContext = mock(Context::class.java)
+                assertFalse(manager.installDownloadedApk(idleContext))
+                verify(idleContext, never()).startActivity(nullable(Intent::class.java))
+                assertEquals(AppUpdateUiState.Checking, manager.state.value)
+
+                // 3. 释放并发检查并重新下载后，无并发操作时 startActivity 失败仍应正常暴露 Error。
+                releaseCheck.countDown()
+                withTimeout(5_000L) {
+                    manager.state.first { it is AppUpdateUiState.Error }
+                }
+                manager.downloadUpdate(release)
+                withTimeout(5_000L) {
+                    manager.state.first { it is AppUpdateUiState.ReadyToInstall }
+                }
+                val failingContext = mock(Context::class.java)
+                `when`(failingContext.packageName).thenReturn("com.nndesk.mobile")
+                doAnswer {
+                    throw IllegalStateException("settings unavailable")
+                }.`when`(failingContext).startActivity(nullable(Intent::class.java))
+
+                assertFalse(manager.installDownloadedApk(failingContext))
+                val err = manager.state.value as? AppUpdateUiState.Error
+                assertNotNull(err)
+                assertTrue(err!!.message.contains("无法打开系统"))
+            } finally {
+                releaseCheck.countDown()
+            }
+        } finally {
+            tempCache.deleteRecursively()
+        }
+    }
+
     private class FakeHttpURLConnection(
         rawUrl: String,
         private val statusCode: Int,
         private val body: ByteArray,
         private val headers: Map<String, String> = emptyMap(),
+        private val onDisconnect: () -> Unit = {},
+        private val onReadBody: () -> Unit = {},
     ) : HttpURLConnection(URL(rawUrl)) {
+        val capturedRequestHeaders: MutableMap<String, String> = Collections.synchronizedMap(mutableMapOf())
+        val disconnected = AtomicBoolean(false)
+        val disconnectCalls = AtomicInteger(0)
+        val responseCodeCalls = AtomicInteger(0)
+
         override fun connect() = Unit
-        override fun disconnect() = Unit
+        override fun disconnect() {
+            disconnected.set(true)
+            disconnectCalls.incrementAndGet()
+            onDisconnect()
+        }
         override fun usingProxy(): Boolean = false
-        override fun getResponseCode(): Int = statusCode
+        override fun setRequestProperty(key: String?, value: String?) {
+            if (key != null && value != null) {
+                capturedRequestHeaders[key] = value
+            }
+        }
+        override fun getRequestProperty(key: String?): String? =
+            key?.let { capturedRequestHeaders[it] }
+        override fun getResponseCode(): Int {
+            responseCodeCalls.incrementAndGet()
+            return statusCode
+        }
         override fun getContentLengthLong(): Long = body.size.toLong()
         override fun getHeaderField(name: String?): String? =
             name?.let { key -> headers.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value }
-        override fun getInputStream(): InputStream = ByteArrayInputStream(body)
+        override fun getInputStream(): InputStream {
+            onReadBody()
+            return ByteArrayInputStream(body)
+        }
     }
 }
