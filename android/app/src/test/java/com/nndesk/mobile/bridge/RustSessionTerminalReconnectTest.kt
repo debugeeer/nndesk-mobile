@@ -1351,6 +1351,7 @@ class RustSessionTerminalReconnectTest {
             windowFitCalls.incrementAndGet()
             if (failWindowFit) throw IllegalStateException("窗口适配发送失败")
         }
+        override suspend fun setAdaptiveMobileDisplayMode(enabled: Boolean, exclusive: Boolean, phoneWidthPx: Int, phoneHeightPx: Int, refreshHz: Int) = Unit
         override suspend fun adjustRemoteFontZoom(delta: Int) { fontZoomDeltas += delta }
         override suspend fun restoreAllRemoteWindows() { restoreAllCalls.incrementAndGet() }
         override suspend fun listRemoteAppsV2(): List<MobileRemoteAppItem> = emptyList()
