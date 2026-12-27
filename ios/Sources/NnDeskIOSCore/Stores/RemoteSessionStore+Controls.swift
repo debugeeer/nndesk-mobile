@@ -213,6 +213,10 @@ extension RemoteSessionStore {
         exclusive: Bool = false
     ) async {
         guard let client else { return }
+        guard snapshot.canMutateRemote, !snapshot.adaptiveDisplayPending else { return }
+        if enabled && (screenWidthPx < 100 || screenHeightPx < 100) {
+            return
+        }
         // 直接透传真实横竖屏画布像素，由 Rust 内核统一执行 8px 对齐与上下限夹紧，避免竖屏被强行翻转成横屏。
         do {
             try await client.setAdaptiveMobileDisplayMode(

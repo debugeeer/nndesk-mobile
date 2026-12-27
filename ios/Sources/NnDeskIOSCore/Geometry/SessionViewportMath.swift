@@ -350,25 +350,6 @@ public enum SessionViewportMath {
         )
     }
 
-    /// 计算匹配手机/平板横屏比例的远端自适应虚拟屏分辨率（强制横屏长边作宽，向下对齐 8 的整数倍）。
-    public static func alignedAdaptiveResolution(
-        screenWidthPx: Int32,
-        screenHeightPx: Int32
-    ) -> (width: Int32, height: Int32) {
-        let rawLong = max(screenWidthPx, screenHeightPx)
-        let rawShort = max(min(screenWidthPx, screenHeightPx), 1)
-
-        var targetW = min(max(rawLong, 1280), 3840)
-        let aspect = Double(rawShort) / Double(max(rawLong, 1))
-        var targetH = Int32((Double(targetW) * aspect).rounded())
-        targetH = min(max(targetH, 720), 2160)
-
-        // 向下对齐 8 像素，确保 NVENC / VideoToolbox YUV420 宏块零绿边。
-        targetW = (targetW / 8) * 8
-        targetH = (targetH / 8) * 8
-        return (max(targetW, 800), max(targetH, 600))
-    }
-
     /// 根据当前设备物理屏幕最高刷新率（如 ProMotion 120Hz 或普通 60Hz）返回真实可选帧率档位，绝不虚标。
     public static func supportedFpsTiers(maxScreenFps: Int32) -> [Int32] {
         let effectiveMax = max(maxScreenFps, 60)

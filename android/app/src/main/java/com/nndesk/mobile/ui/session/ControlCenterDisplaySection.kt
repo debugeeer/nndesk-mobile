@@ -110,23 +110,27 @@ internal fun SessionAdaptiveDisplayAutoSyncEffect(
         0 to 0
     }
     val targetHz = deviceMaxRefreshHz.roundToInt().coerceIn(30, 120)
-    var lastSyncedTarget by remember { mutableStateOf<Triple<Int, Int, Boolean>?>(null) }
+    var lastSyncedTarget by remember { mutableStateOf<List<Int>?>(null) }
 
     LaunchedEffect(enabled, exclusive, pending, supportsVirtualDisplay, canMutate, hasValidSize, targetW, targetH, targetHz) {
         if (!enabled || !supportsVirtualDisplay || !canMutate) {
             lastSyncedTarget = null
             return@LaunchedEffect
         }
-        if (pending || !hasValidSize) {
+        if (!hasValidSize) {
             return@LaunchedEffect
         }
-        val current = Triple(targetW, targetH, exclusive)
+        val current = listOf(targetW, targetH, targetHz, if (exclusive) 1 else 0)
         val prev = lastSyncedTarget
         if (prev == null) {
+            // 首次开启即记录初始基线（即便仍在 pending），防止首次挂载期间旋转屏幕后误把新方向当作基线而漏同步。
             lastSyncedTarget = current
             return@LaunchedEffect
         }
-        if (prev != current && prev.third == exclusive) {
+        if (pending) {
+            return@LaunchedEffect
+        }
+        if (prev != current && prev[3] == current[3]) {
             delay(350L)
             lastSyncedTarget = current
             controller.setPhoneAspectVirtualDisplay(
@@ -319,11 +323,7 @@ internal fun DisplayManagementSection(
                 uiState.phoneAspectVirtualDisplayPending ->
                     "正在挂载自适应虚拟屏…"
                 uiState.phoneAspectVirtualDisplayEnabled && uiState.phoneAspectVirtualDisplayExclusive ->
-                    if (uiState.peerOs == DeviceOsKind.MACOS) {
-                        "已独占虚拟屏：物理屏已镜像至贴合手机比例的虚拟屏"
-                    } else {
-                        "已独占虚拟屏：物理屏已关闭，全部窗口已收拢至此屏幕"
-                    }
+                    "已独占虚拟屏：物理屏已关闭，全部窗口已收拢至此屏幕"
                 else ->
                     "自动创建贴合本机全面屏比例的无黑边专属桌面"
             },
@@ -341,9 +341,7 @@ internal fun DisplayManagementSection(
             },
         )
 
-        if (uiState.capabilities.supportsVirtualDisplay &&
-            (uiState.peerOs == DeviceOsKind.WINDOWS || uiState.peerOs == DeviceOsKind.MACOS)
-        ) {
+        if (uiState.capabilities.supportsVirtualDisplay && uiState.peerOs == DeviceOsKind.WINDOWS) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -386,11 +384,7 @@ internal fun DisplayManagementSection(
                 )
             }
             Text(
-                text = if (uiState.peerOs == DeviceOsKind.MACOS) {
-                    "macOS 独占模式会将物理屏镜像到贴合手机比例的虚拟屏并收拢全部窗口，退出时自动解除镜像恢复原分辨率。"
-                } else {
-                    "Windows 独占模式会关闭物理显示器并将窗口收拢到虚拟屏，折叠/转屏优先原地改分辨率；退出时自动恢复物理屏。"
-                },
+                text = "Windows 独占模式会关闭物理显示器并将窗口收拢到虚拟屏，折叠/转屏优先原地改分辨率；退出时自动恢复物理屏。",
                 style = typography.micro,
                 color = colors.subtle,
             )

@@ -542,14 +542,44 @@ fn exclusive_adaptive_virtual_display_handles_headless_ttl_inflight_and_mode_swi
 
     mac_excl.begin_request(outer_req, Some(23), &[mac_phys.clone(), mac_v_old.clone()]);
     assert_eq!(
-        mac_excl.on_topology(&[mac_phys.clone(), mac_v_old]),
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_old.clone()]),
+        AdaptiveTopologyAction::None
+    );
+    // 7. 原地改分辨率收到异步拒绝时，恢复已确认的虚拟屏 23 与原请求，并清理 pre_resize 上下文。
+    assert!(mac_excl.on_attach_rejected());
+    assert!(mac_excl.enabled && mac_excl.exclusive && !mac_excl.is_pending());
+    assert_eq!(mac_excl.virtual_display_id, Some(23));
+    assert_eq!(mac_excl.request, Some(inner_req));
+    assert_eq!(mac_excl.pre_resize_dimensions, None);
+
+    // 再次发起原地缩放：中间异常尺寸不得提前确认，仅匹配目标尺寸才确认 SwitchTo(23)。
+    mac_excl.begin_request(outer_req, Some(23), &[mac_phys.clone(), mac_v_old]);
+    let mut mac_v_mid = make_display(23, true);
+    mac_v_mid.width = 1280;
+    mac_v_mid.height = 1280;
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_mid]),
         AdaptiveTopologyAction::None
     );
     assert_eq!(
-        mac_excl.on_topology(&[mac_phys, mac_v_new]),
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_new.clone()]),
         AdaptiveTopologyAction::SwitchTo(23)
     );
     assert!(!mac_excl.is_pending() && mac_excl.virtual_display_id == Some(23));
+
+    // 8. 退出非零 ID 独占屏：物理屏持续在线时，必须等目标虚拟屏 23 真正从拓扑消失后再切回物理屏 1。
+    mac_excl.mark_exclusive_detached_for_restore_of(Some(23));
+    assert!(mac_excl.pending_restore_physical);
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_new]),
+        AdaptiveTopologyAction::None
+    );
+    assert!(mac_excl.pending_restore_physical);
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys]),
+        AdaptiveTopologyAction::SwitchTo(1)
+    );
+    assert!(!mac_excl.pending_restore_physical && !mac_excl.is_pending());
 }
 
 #[test]
