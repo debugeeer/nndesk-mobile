@@ -346,6 +346,7 @@ fn health(relay_url: &str, port: u16) -> ServerHealthDto {
         relay_quic_port: Some(port),
         relay_stun_ports: Some([3478, 3479]),
         relay_quic_cert_pem: None,
+        nat_discovery: None,
     }
 }
 

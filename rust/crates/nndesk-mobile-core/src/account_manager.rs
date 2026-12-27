@@ -78,6 +78,7 @@ pub(super) struct AccountMemoryState {
     pub(super) discovered_relay_url: Option<String>,
     pub(super) discovered_quic_port: Option<u16>,
     pub(super) discovered_stun_ports: Option<[u16; 2]>,
+    pub(super) discovered_nat_discovery: Option<crate::server_client::ServerNatDiscoveryDto>,
     pub(super) discovered_cert_pem: Option<String>,
     pub(super) last_synced_unix_secs: Option<i64>,
     pub(super) synced_host_count: usize,
@@ -267,38 +268,73 @@ impl MobileAccountManager {
     /// STUN 域名留给端点绑定时解析，避免在账号状态锁内等待 DNS。
     pub fn advertised_custom_relay(&self) -> (Option<String>, CustomRelayHint) {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let (relay_url, stun_ports, quic_port, cert_pem) = if let Some(session) = &guard.session {
-            if discovered_matches_session(&guard, session) {
-                (
-                    session
-                        .relay_url
-                        .clone()
-                        .or_else(|| guard.discovered_relay_url.clone()),
-                    session.relay_stun_ports.or(guard.discovered_stun_ports),
-                    session.relay_quic_port.or(guard.discovered_quic_port),
-                    session
-                        .relay_quic_cert_pem
-                        .as_deref()
-                        .or(guard.discovered_cert_pem.as_deref()),
-                )
+        let (relay_url, stun_ports, quic_port, cert_pem, nat_discovery) =
+            if let Some(session) = &guard.session {
+                if discovered_matches_session(&guard, session) {
+                    (
+                        session
+                            .relay_url
+                            .clone()
+                            .or_else(|| guard.discovered_relay_url.clone()),
+                        session.relay_stun_ports.or(guard.discovered_stun_ports),
+                        session.relay_quic_port.or(guard.discovered_quic_port),
+                        session
+                            .relay_quic_cert_pem
+                            .as_deref()
+                            .or(guard.discovered_cert_pem.as_deref()),
+                        guard.discovered_nat_discovery.clone(),
+                    )
+                } else {
+                    (
+                        session.relay_url.clone(),
+                        session.relay_stun_ports,
+                        session.relay_quic_port,
+                        session.relay_quic_cert_pem.as_deref(),
+                        None,
+                    )
+                }
             } else {
                 (
-                    session.relay_url.clone(),
-                    session.relay_stun_ports,
-                    session.relay_quic_port,
-                    session.relay_quic_cert_pem.as_deref(),
+                    guard.discovered_relay_url.clone(),
+                    guard.discovered_stun_ports,
+                    guard.discovered_quic_port,
+                    guard.discovered_cert_pem.as_deref(),
+                    guard.discovered_nat_discovery.clone(),
                 )
-            }
-        } else {
-            (
-                guard.discovered_relay_url.clone(),
-                guard.discovered_stun_ports,
-                guard.discovered_quic_port,
-                guard.discovered_cert_pem.as_deref(),
-            )
-        };
+            };
         let mut hint = CustomRelayHint::from_stun_ports(relay_url.as_deref(), stun_ports);
         hint.extra_root_certs_der = parse_pem_certs_to_der(cert_pem);
+        if let Some(nat) = nat_discovery.as_ref() {
+            for site in &nat.stun_sites {
+                let host = reqwest::Url::parse(site.host.trim())
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| site.host.trim().to_owned());
+                if !host.is_empty() {
+                    hint.add_stun_site_with_discovery(
+                        &site.id,
+                        &host,
+                        site.ports,
+                        site.supports_rfc5780,
+                    );
+                }
+            }
+            if let Some(url) = relay_url.as_deref()
+                && let Some(qad) = nat.qad_endpoints.iter().find(|entry| {
+                    entry.relay_url.trim().trim_end_matches('/').eq_ignore_ascii_case(
+                        url.trim().trim_end_matches('/'),
+                    )
+                })
+                && qad.udp_port > 0
+            {
+                let advertised = if qad.advertised_url.trim().is_empty() {
+                    url
+                } else {
+                    &qad.advertised_url
+                };
+                hint.set_qad_configured_from_relay_url(url, advertised, qad.udp_port);
+            }
+        }
         apply_legacy_qad(&mut hint, relay_url.as_deref(), quic_port);
         (relay_url, hint)
     }
@@ -391,6 +427,7 @@ impl MobileAccountManager {
         guard.discovered_relay_url = None;
         guard.discovered_quic_port = None;
         guard.discovered_stun_ports = None;
+        guard.discovered_nat_discovery = None;
         guard.discovered_cert_pem = None;
         guard.synced_host_count = 0;
         guard.last_synced_unix_secs = None;

@@ -367,6 +367,7 @@ impl MobileAccountManager {
             guard.discovered_relay_url = health.relay_url.clone();
             guard.discovered_quic_port = health.relay_quic_port;
             guard.discovered_stun_ports = health.relay_stun_ports;
+            guard.discovered_nat_discovery = health.nat_discovery.clone();
             guard.discovered_cert_pem = health.relay_quic_cert_pem.clone();
 
             if let Some(sess) = guard.session.as_mut()

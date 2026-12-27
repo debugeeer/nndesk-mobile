@@ -22,7 +22,8 @@ use nndesk_domain::{
 };
 use nndesk_protocol::{
     ControlMessage, FEAT_APPS_CATALOG_V2, FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE,
-    FEAT_MOBILE_VIEWPORT_FIT, PeerCapabilitiesExtInfo, xorshift64_payload,
+    FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_TRAVERSAL_V2, FEAT_TRAVERSAL_V3,
+    FEAT_VIDEO_DELIVERY_FEEDBACK, PeerCapabilitiesExtInfo, xorshift64_payload,
 };
 
 pub use crate::runtime::diagnostics_local::build_mobile_local_link_diagnosis;
@@ -45,13 +46,26 @@ const DIAG_BURST_BYTES: usize = 128 * 1024;
 /// RTT 抖动采样微探针轮数。
 const DIAG_RTT_ROUNDS: usize = 4;
 
-/// 返回移动端主控节点对外宣告的 v3 扩展能力集合。
+/// 返回移动端免视频轻量 RPC 连接对外宣告的 v3 扩展能力集合（故意不包含 OOB/V2/V3 与交付反馈位）。
 pub fn mobile_viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
     PeerCapabilitiesExtInfo {
         feature_bits: FEAT_DIAG_PROBE
             | FEAT_MOBILE_VIEWPORT_FIT
             | FEAT_APPS_CATALOG_V2
             | FEAT_CURSOR_PRESENTATION,
+        hw_encode: false,
+        capture_backend: String::new(),
+    }
+}
+
+/// 返回移动端活跃远控视频会话对外宣告的完整扩展能力集合（含 OOB V1/V2/V3 与视频交付速率反馈）。
+pub fn mobile_session_capabilities_ext() -> PeerCapabilitiesExtInfo {
+    PeerCapabilitiesExtInfo {
+        feature_bits: mobile_viewer_capabilities_ext().feature_bits
+            | FEAT_OOB_P2P_UPGRADE
+            | FEAT_TRAVERSAL_V2
+            | FEAT_TRAVERSAL_V3
+            | FEAT_VIDEO_DELIVERY_FEEDBACK,
         hw_encode: false,
         capture_backend: String::new(),
     }

@@ -75,6 +75,38 @@ pub struct ServerHealthDto {
     pub relay_stun_ports: Option<[u16; 2]>,
     #[serde(default)]
     pub relay_quic_cert_pem: Option<String>,
+    #[serde(default)]
+    pub nat_discovery: Option<ServerNatDiscoveryDto>,
+}
+
+/// 移动端轻量镜像的 `GET /api/v1/health` `nat_discovery` 字段（不依赖桌面 `cloud` feature）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ServerNatDiscoveryDto {
+    #[serde(default)]
+    pub stun_sites: Vec<ServerStunSiteDto>,
+    #[serde(default)]
+    pub qad_endpoints: Vec<ServerQadEndpointDto>,
+}
+
+/// 单个 STUN 站点发现元数据（保留 `supports_rfc5780` 能力标记）。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ServerStunSiteDto {
+    #[serde(default)]
+    pub id: String,
+    pub host: String,
+    pub ports: [u16; 2],
+    #[serde(default)]
+    pub supports_rfc5780: bool,
+}
+
+/// 单个自建中继 QAD 端点发现元数据。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ServerQadEndpointDto {
+    pub relay_url: String,
+    #[serde(default)]
+    pub udp_port: u16,
+    #[serde(default)]
+    pub advertised_url: String,
 }
 
 /// 旧版/部分网关可能把未声明的 registration_mode 编码为 null；与缺失字段一样归为 unknown。
