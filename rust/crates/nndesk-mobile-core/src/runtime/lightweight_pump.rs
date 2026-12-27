@@ -22,6 +22,9 @@ use crate::runtime::{
     lightweight_pool::CachedLightweightConn,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// 判定 `recv_control` 返回的错误是否属于「完整帧已从流中读出、仅因高版本扩展枚举变体而反序列化失败」的可安全跳过错误。
 ///
 /// 设计原因与约束：
@@ -37,6 +40,20 @@ pub fn is_skippable_unknown_control_error(err: &AppError) -> bool {
                 || lower.contains("serde deserialization")
         }
         _ => false,
+    }
+}
+
+/// 在每条连接上先处理传输层控制帧；能力和远端中继策略仍交给上层，升级信令只消费一次。
+pub(crate) async fn recv_routed_control(
+    transport: &dyn PeerTransport,
+) -> Result<Option<ControlMessage>, AppError> {
+    loop {
+        let Some(message) = transport.recv_control().await? else {
+            return Ok(None);
+        };
+        if !transport.route_p2p_control(&message) {
+            return Ok(Some(message));
+        }
     }
 }
 
@@ -102,11 +119,8 @@ pub(crate) fn spawn_lightweight_control_pump(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                inbound = transport.recv_control() => {
+                inbound = recv_routed_control(transport.as_ref()) => {
                     match inbound {
-                        Ok(Some(ControlMessage::P2pUpgradeSignal(msg))) => {
-                            transport.handle_p2p_upgrade_signal(msg);
-                        }
                         Ok(Some(ControlMessage::PeerCapabilitiesExt {
                             feature_bits,
                             hw_encode,

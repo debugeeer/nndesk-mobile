@@ -171,8 +171,7 @@ pub fn urls_contain_relay(urls: &[String], adv_url: &str) -> bool {
 
 /// 统一计算生效的 `(RelayPolicy, CustomRelayHint)` 组合（冷启动装配与运行期热切换共享单一真值）。
 ///
-/// 设计原因与约束：当用户显式配置了 `RelayPolicy::Custom(urls)` 时，仅在 `urls` 确实包含自建服通告的
-/// `adv_url` 时才附加自建服 `adv_hint`（QAD 端口与自签证书固定），严防错误证书/端口污染无关第三方中继。
+/// STUN 站点独立于中继；QAD 与证书只允许用于匹配的自建中继，纯直连模式清空所有提示。
 pub fn resolve_effective_relay_policy_and_hint(
     policy: RelayPolicy,
     adv_url: Option<String>,
@@ -183,18 +182,19 @@ pub fn resolve_effective_relay_policy_and_hint(
             let matched = adv_url
                 .as_deref()
                 .is_some_and(|adv| urls_contain_relay(&urls, adv));
-            let hint = if matched {
-                adv_hint
-            } else {
-                CustomRelayHint::default()
-            };
+            let mut hint = adv_hint;
+            if !matched {
+                hint.clear_relay_scoped();
+            }
             (RelayPolicy::Custom(urls), hint)
         }
         RelayPolicy::DefaultN0 => {
             if let Some(url) = adv_url.filter(|u| !u.trim().is_empty()) {
                 (RelayPolicy::Custom(vec![url]), adv_hint)
             } else {
-                (RelayPolicy::DefaultN0, CustomRelayHint::default())
+                let mut hint = adv_hint;
+                hint.clear_relay_scoped();
+                (RelayPolicy::DefaultN0, hint)
             }
         }
         RelayPolicy::Disabled => (RelayPolicy::Disabled, CustomRelayHint::default()),

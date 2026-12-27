@@ -23,8 +23,8 @@ use crate::{
     error::MobileError,
     media::SessionMediaEngine,
     runtime::{
-        MobileCoreRuntime, control_rpc::ControlRpcHub, diagnostics::mobile_session_capabilities_ext,
-        helpers::parse_device_uuid,
+        MobileCoreRuntime, control_rpc::ControlRpcHub,
+        diagnostics::mobile_session_capabilities_ext, helpers::parse_device_uuid,
     },
     session::{
         MobileRemoteSession, PendingVideoRecovery,

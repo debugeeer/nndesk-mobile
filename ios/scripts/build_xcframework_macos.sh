@@ -89,14 +89,14 @@ refresh_swift_bindings_if_needed() {
   fi
 
   echo "[build_xcframework_macos] 编译宿主库以生成最新 Swift UniFFI 绑定..."
-  cargo build --manifest-path "${RUST_DIR}/Cargo.toml" -p nndesk-mobile-core --lib
+  cargo build --locked --manifest-path "${RUST_DIR}/Cargo.toml" -p nndesk-mobile-core --lib
 
   local host_dylib="${CARGO_TARGET_DIR:-${RUST_DIR}/target}/debug/libnndesk_mobile_core.dylib"
   local gen_tmp
   gen_tmp="$(mktemp -d)"
   trap 'rm -rf "${gen_tmp}"' RETURN
 
-  cargo run --manifest-path "${RUST_DIR}/Cargo.toml" -p nndesk-uniffi-bindgen -- \
+  cargo run --locked --manifest-path "${RUST_DIR}/Cargo.toml" -p nndesk-uniffi-bindgen -- \
     generate --library "${host_dylib}" --language swift --out-dir "${gen_tmp}"
 
   mkdir -p "${IOS_DIR}/Sources/NnDeskMobileCore" "${FFI_INCLUDE_DIR}"
@@ -114,7 +114,7 @@ refresh_swift_bindings_if_needed() {
 
 # 编译真机 arm64 与模拟器 arm64 + x86_64 三路静态库，并用 lipo 合并模拟器通用切片。
 build_ios_staticlibs() {
-  local cargo_flags=(--manifest-path "${RUST_DIR}/Cargo.toml" -p nndesk-mobile-core --lib)
+  local cargo_flags=(--locked --manifest-path "${RUST_DIR}/Cargo.toml" -p nndesk-mobile-core --lib)
   local lib_subdir="debug"
   if [[ "${PROFILE}" == "release" ]]; then
     cargo_flags+=(--release)

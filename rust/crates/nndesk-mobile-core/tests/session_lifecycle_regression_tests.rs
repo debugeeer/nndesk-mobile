@@ -25,8 +25,8 @@ use nndesk_mobile_core::{
     session::lifecycle::{SERVICE_TAKEOVER_PENDING_TTL, is_service_takeover_deadline_active},
 };
 use nndesk_protocol::{
-    AuthMethod, ControlMessage, DisplayDescriptor, HostPlatformCapabilities, StreamNegotiation,
-    SystemControlKind,
+    AuthMethod, ControlMessage, DisplayDescriptor, FEAT_TRAVERSAL_V3, FEAT_VIDEO_DELIVERY_FEEDBACK,
+    HostPlatformCapabilities, StreamNegotiation, SystemControlKind,
 };
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, build_share_ticket};
 use tempfile::tempdir;
@@ -182,6 +182,7 @@ fn remote_session_closing_preserves_reason_and_transitions_to_failed() {
     });
 }
 
+/// 服务接管前后的控制泵都必须在流协商后处理能力并回复。
 #[test]
 fn host_service_takeover_and_request_input_elevation_auto_reconnect_cleanly() {
     let dir = tempdir().expect("tempdir");
@@ -200,6 +201,8 @@ fn host_service_takeover_and_request_input_elevation_auto_reconnect_cleanly() {
     let saw_elevation_host = Arc::clone(&saw_elevation_req);
     let accepted_count = Arc::new(AtomicUsize::new(0));
     let accepted_host = Arc::clone(&accepted_count);
+    let capability_replies = Arc::new(AtomicUsize::new(0));
+    let replies_host = Arc::clone(&capability_replies);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -231,8 +234,15 @@ fn host_service_takeover_and_request_input_elevation_auto_reconnect_cleanly() {
             {
                 let peer: Arc<dyn PeerTransport> = Arc::from(peer_box);
                 complete_handshake(peer.as_ref()).await;
+                send_host_capabilities(peer.as_ref()).await;
                 accepted_host.fetch_add(1, Ordering::SeqCst);
                 while let Ok(Some(msg)) = peer.recv_control().await {
+                    if let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } = &msg
+                        && feature_bits & (FEAT_TRAVERSAL_V3 | FEAT_VIDEO_DELIVERY_FEEDBACK)
+                            == FEAT_TRAVERSAL_V3 | FEAT_VIDEO_DELIVERY_FEEDBACK
+                    {
+                        replies_host.fetch_add(1, Ordering::SeqCst);
+                    }
                     if matches!(msg, ControlMessage::RequestInputElevation) {
                         saw_elevation_host.store(true, Ordering::SeqCst);
                         let _ = peer
@@ -258,8 +268,15 @@ fn host_service_takeover_and_request_input_elevation_auto_reconnect_cleanly() {
             {
                 let peer: Arc<dyn PeerTransport> = Arc::from(peer_box);
                 complete_handshake(peer.as_ref()).await;
+                send_host_capabilities(peer.as_ref()).await;
                 accepted_host.fetch_add(1, Ordering::SeqCst);
                 while let Ok(Some(msg)) = peer.recv_control().await {
+                    if let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } = &msg
+                        && feature_bits & (FEAT_TRAVERSAL_V3 | FEAT_VIDEO_DELIVERY_FEEDBACK)
+                            == FEAT_TRAVERSAL_V3 | FEAT_VIDEO_DELIVERY_FEEDBACK
+                    {
+                        replies_host.fetch_add(1, Ordering::SeqCst);
+                    }
                     if let ControlMessage::Ping { seq, client_ts_us } = msg {
                         let _ = peer
                             .send_control(&ControlMessage::Pong {
@@ -297,6 +314,17 @@ fn host_service_takeover_and_request_input_elevation_auto_reconnect_cleanly() {
             .await
             .expect("connect session");
 
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while capability_replies.load(Ordering::SeqCst) < 1
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            capability_replies.load(Ordering::SeqCst),
+            1,
+            "first connection replies after negotiation"
+        );
         Arc::clone(&session)
             .request_input_elevation()
             .await
@@ -305,6 +333,7 @@ fn host_service_takeover_and_request_input_elevation_auto_reconnect_cleanly() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         while tokio::time::Instant::now() < deadline {
             if accepted_count.load(Ordering::SeqCst) >= 2
+                && capability_replies.load(Ordering::SeqCst) >= 2
                 && session.snapshot().phase == MobileSessionPhase::Streaming
             {
                 break;
@@ -314,6 +343,11 @@ fn host_service_takeover_and_request_input_elevation_auto_reconnect_cleanly() {
 
         assert!(saw_elevation_req.load(Ordering::SeqCst));
         assert_eq!(accepted_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            capability_replies.load(Ordering::SeqCst),
+            2,
+            "reconnected session replies after negotiation"
+        );
         assert_eq!(session.snapshot().phase, MobileSessionPhase::Streaming);
         assert!(
             listener.errors.lock().unwrap().is_empty(),
@@ -638,6 +672,17 @@ fn network_auto_reconnect_fast_fails_on_auth_rejection() {
             "on_session_error must surface auth rejection reason, got {errors:?}"
         );
     });
+}
+
+/// 模拟主机在流协商结束后才通告能力，覆盖初连和服务接管重连。
+async fn send_host_capabilities(peer: &dyn PeerTransport) {
+    peer.send_control(&ControlMessage::PeerCapabilitiesExt {
+        feature_bits: FEAT_TRAVERSAL_V3 | FEAT_VIDEO_DELIVERY_FEEDBACK,
+        hw_encode: true,
+        capture_backend: "test".to_owned(),
+    })
+    .await
+    .expect("send host capabilities");
 }
 
 async fn complete_handshake(peer: &dyn PeerTransport) {

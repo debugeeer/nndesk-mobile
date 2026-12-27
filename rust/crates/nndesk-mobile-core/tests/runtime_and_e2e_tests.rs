@@ -20,7 +20,7 @@ use nndesk_mobile_core::{
         lightweight_pool::build_viewer_only_endpoint_config,
     },
 };
-use nndesk_transport::{CustomRelayHint, IrohTransportEndpoint};
+use nndesk_transport::{CustomRelayHint, IrohTransportEndpoint, QadState};
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -145,6 +145,7 @@ fn ordinary_preference_save_preserves_authoritative_device_name_over_stale_reque
     assert_eq!(loaded.theme_mode, MobileThemeMode::Dark);
 }
 
+/// 登录把独立 STUN 配置应用到传输，退出后必须清除。
 #[test]
 fn account_sync_registers_android_controller_filters_hosts_and_revokes_on_logout() {
     let dir = tempdir().expect("tempdir");
@@ -194,7 +195,7 @@ fn account_sync_registers_android_controller_filters_hosts_and_revokes_on_logout
                 } else if first_line.starts_with("GET /api/v1/health") {
                     (
                         "200 OK",
-                        r#"{"status":"ok","version":"0.2.0","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#
+                        r#"{"status":"ok","version":"0.2.0","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open","nat_discovery":{"version":2,"stun_sites":[{"id":"standalone","host":"127.0.0.1","ports":[13478,13479],"supports_rfc5780":true}],"qad":[]}}"#
                             .to_owned(),
                     )
                 } else if first_line.starts_with("POST /api/v1/devices/register") {
@@ -237,6 +238,14 @@ fn account_sync_registers_android_controller_filters_hosts_and_revokes_on_logout
     ))
     .expect("login account");
     assert!(snap.signed_in);
+    let active_hint = rt.active_transport_custom_relay_hint();
+    assert_eq!(active_hint.stun_sites.len(), 1);
+    assert_eq!(active_hint.stun_sites[0].id, "standalone");
+    assert!(active_hint.stun_sites[0].supports_rfc5780);
+    assert_eq!(
+        active_hint.stun_addrs,
+        [13478, 13479].map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+    );
     assert_eq!(
         snap.synced_host_count, 1,
         "mobile controller must be excluded from host list"
@@ -249,6 +258,11 @@ fn account_sync_registers_android_controller_filters_hosts_and_revokes_on_logout
     assert!(devices[0].has_wol);
 
     pollster_block_on(Arc::clone(&rt).logout_account()).expect("logout");
+    assert!(
+        rt.active_transport_custom_relay_hint()
+            .stun_sites
+            .is_empty()
+    );
     let calls = call_log.lock().unwrap().clone();
     let del_idx = calls
         .iter()
@@ -289,9 +303,9 @@ fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
     rt.block_on(fut)
 }
 
-/// 即使携带 STUN 端口，也只能把提示交给匹配通告的中继。
+/// STUN 独立保留，中继专属 QAD 与证书必须匹配目标地址。
 #[test]
-fn effective_relay_policy_only_attaches_hint_when_custom_urls_match_advertised_relay() {
+fn effective_relay_policy_preserves_stun_and_scopes_qad_to_matching_relay() {
     let adv_url = "https://relay.example.internal:3340/".to_owned();
     let mut adv_hint = CustomRelayHint::from_stun_ports(Some(&adv_url), Some([3478, 3479]));
     adv_hint.extra_root_certs_der = vec![vec![0x30, 0x82, 0x01, 0x0A]];
@@ -328,7 +342,20 @@ fn effective_relay_policy_only_attaches_hint_when_custom_urls_match_advertised_r
         unmatched_policy,
         RelayPolicy::Custom(vec!["https://thirdparty.relay.org".to_owned()])
     );
-    assert_eq!(unmatched_hint, CustomRelayHint::default());
+    let mut expected_unmatched = adv_hint.clone();
+    expected_unmatched.clear_relay_scoped();
+    assert_eq!(unmatched_hint, expected_unmatched);
+    assert_eq!(unmatched_hint.stun_host, adv_hint.stun_host);
+    assert_eq!(unmatched_hint.stun_sites, adv_hint.stun_sites);
+    assert_eq!(unmatched_hint.qad_state(&adv_url), QadState::Unknown);
+    assert!(unmatched_hint.extra_root_certs_der.is_empty());
+
+    let (stun_only_policy, stun_only_hint) =
+        resolve_effective_relay_policy_and_hint(RelayPolicy::DefaultN0, None, adv_hint.clone());
+    assert_eq!(stun_only_policy, RelayPolicy::DefaultN0);
+    assert_eq!(stun_only_hint.stun_sites, adv_hint.stun_sites);
+    assert_eq!(stun_only_hint.qad_state(&adv_url), QadState::Unknown);
+    assert!(stun_only_hint.extra_root_certs_der.is_empty());
 
     // 3. DefaultN0 模式下自动接管自建服通告中继与证书提示；Disabled 模式清空提示
     let (auto_policy, auto_hint) = resolve_effective_relay_policy_and_hint(

@@ -385,6 +385,7 @@ fn emit_active_cursor_snapshot(
     emit_cursor_snapshot(session, cursor_state, display_id);
 }
 
+/// 按连接代次接收已路由的控制帧，重连后的新泵使用新传输状态。
 async fn run_control_pump(
     session: Arc<MobileRemoteSession>,
     transport: Arc<dyn nndesk_application::ports::transport::PeerTransport>,
@@ -395,7 +396,7 @@ async fn run_control_pump(
     loop {
         let inbound = tokio::select! {
             _ = cancel.cancelled() => break,
-            msg = transport.recv_control() => msg,
+            msg = crate::runtime::lightweight_pump::recv_routed_control(transport.as_ref()) => msg,
         };
         match inbound {
             Ok(Some(ControlMessage::SessionClosing { reason })) => {
@@ -426,7 +427,7 @@ async fn run_control_pump(
     }
 }
 
-/// 将升级信令交给收到它的连接，避免重连后推进另一条连接的状态机。
+/// 传输层路由后继续更新会话能力缓存、回复和其他应用状态。
 async fn handle_inbound_control(
     session: &Arc<MobileRemoteSession>,
     transport: &Arc<dyn nndesk_application::ports::transport::PeerTransport>,
@@ -435,7 +436,6 @@ async fn handle_inbound_control(
     cursor_state: &Arc<Mutex<MobileCursorPumpState>>,
 ) {
     match msg {
-        ControlMessage::P2pUpgradeSignal(msg) => transport.handle_p2p_upgrade_signal(msg),
         ControlMessage::DisplayTopology(displays) => {
             // 严格遵守 adaptive_op_lock -> mirror 锁序，并串行化拓扑状态迁移与后续切屏/重挂派发。
             let op_guard = session.adaptive_op_lock.lock().await;

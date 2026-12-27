@@ -10,7 +10,7 @@ pub mod diagnostics;
 pub mod diagnostics_local;
 pub mod helpers;
 pub mod lightweight_pool;
-mod lightweight_pump;
+pub(crate) mod lightweight_pump;
 pub mod tool_dispatch;
 pub mod transport_hub;
 
@@ -596,6 +596,7 @@ mod tests {
         assert_eq!(max_port.wol_port, Some(65535));
     }
 
+    /// 同账号设备快照优先于全局本地行，避免把操作写入错误的数据域。
     #[test]
     fn mutation_resolution_prefers_account_device_snapshot_over_shared_local_row() {
         let rt = runtime();
@@ -634,6 +635,7 @@ mod tests {
                 relay_quic_port: None,
                 relay_stun_ports: None,
                 relay_quic_cert_pem: None,
+                nat_discovery: None,
                 legacy_server_mode: false,
                 synced_host_count: 1,
                 last_synced_unix_secs: None,
@@ -702,6 +704,7 @@ mod tests {
         let _ = browser;
     }
 
+    /// 构造缺省旧版 NAT 字段的会话，覆盖旧 Vault 记录的兼容路径。
     fn signed_in_session() -> StoredMobileAccount {
         StoredMobileAccount {
             server_url: "https://a.example".to_string(),
@@ -712,6 +715,7 @@ mod tests {
             relay_quic_port: None,
             relay_stun_ports: None,
             relay_quic_cert_pem: None,
+            nat_discovery: None,
             legacy_server_mode: false,
             synced_host_count: 1,
             last_synced_unix_secs: None,

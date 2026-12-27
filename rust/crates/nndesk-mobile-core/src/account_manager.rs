@@ -6,6 +6,7 @@
 //! @author kongweiguang
 
 mod device_sync;
+mod discovery;
 mod local_device;
 mod logout;
 mod mutations;
@@ -29,6 +30,7 @@ use std::{
     },
 };
 
+use discovery::discovery_hint;
 use nndesk_application::ports::{
     storage::{DeviceRepository, SecretVault},
     transport::PeerAddress,
@@ -41,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::MobileError,
     security_adapter::DiagnosticLogBuffer,
-    server_client::{MobileServerClient, normalize_registration_mode, parse_pem_certs_to_der},
+    server_client::{MobileServerClient, ServerNatDiscoveryDto, normalize_registration_mode},
     types::{MobileAccountSnapshot, MobileServerProbe},
 };
 
@@ -61,6 +63,8 @@ pub(crate) struct StoredMobileAccount {
     #[serde(default)]
     pub(super) relay_quic_cert_pem: Option<String>,
     #[serde(default)]
+    pub(super) nat_discovery: Option<ServerNatDiscoveryDto>,
+    #[serde(default)]
     pub(super) legacy_server_mode: bool,
     #[serde(default)]
     pub(super) synced_host_count: usize,
@@ -78,7 +82,7 @@ pub(super) struct AccountMemoryState {
     pub(super) discovered_relay_url: Option<String>,
     pub(super) discovered_quic_port: Option<u16>,
     pub(super) discovered_stun_ports: Option<[u16; 2]>,
-    pub(super) discovered_nat_discovery: Option<crate::server_client::ServerNatDiscoveryDto>,
+    pub(super) discovered_nat_discovery: Option<ServerNatDiscoveryDto>,
     pub(super) discovered_cert_pem: Option<String>,
     pub(super) last_synced_unix_secs: Option<i64>,
     pub(super) synced_host_count: usize,
@@ -105,22 +109,6 @@ pub(super) fn discovered_matches_session(
         .discovered_server_url
         .as_deref()
         .is_some_and(|url| same_server_url(url, &session.server_url))
-}
-
-/// 旧版健康接口仅通告单一 QAD 端口，迁移为绑定当前中继 URL 的逐中继状态；
-/// 端口缺失保持 `Unknown`，避免把旧服务端未声明误判为显式关闭。
-fn apply_legacy_qad(hint: &mut CustomRelayHint, relay_url: Option<&str>, port: Option<u16>) {
-    let Some(url) = relay_url.map(str::trim).filter(|url| !url.is_empty()) else {
-        return;
-    };
-    let Some(port) = port else {
-        return;
-    };
-    let host = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_owned))
-        .unwrap_or_else(|| url.to_owned());
-    hint.set_qad_configured(url, &host, port);
 }
 
 /// 移动端账号同步与云端节点寻址提示协调器。
@@ -203,13 +191,12 @@ impl MobileAccountManager {
         let Ok(stored) = serde_json::from_slice::<StoredMobileAccount>(&raw) else {
             return (None, CustomRelayHint::default());
         };
-        let mut hint =
-            CustomRelayHint::from_stun_ports(stored.relay_url.as_deref(), stored.relay_stun_ports);
-        hint.extra_root_certs_der = parse_pem_certs_to_der(stored.relay_quic_cert_pem.as_deref());
-        apply_legacy_qad(
-            &mut hint,
+        let hint = discovery_hint(
             stored.relay_url.as_deref(),
+            stored.relay_stun_ports,
             stored.relay_quic_port,
+            stored.relay_quic_cert_pem.as_deref(),
+            stored.nat_discovery.as_ref(),
         );
         (stored.relay_url, hint)
     }
@@ -282,7 +269,7 @@ impl MobileAccountManager {
                             .relay_quic_cert_pem
                             .as_deref()
                             .or(guard.discovered_cert_pem.as_deref()),
-                        guard.discovered_nat_discovery.clone(),
+                        session.nat_discovery.as_ref(),
                     )
                 } else {
                     (
@@ -290,7 +277,7 @@ impl MobileAccountManager {
                         session.relay_stun_ports,
                         session.relay_quic_port,
                         session.relay_quic_cert_pem.as_deref(),
-                        None,
+                        session.nat_discovery.as_ref(),
                     )
                 }
             } else {
@@ -299,43 +286,16 @@ impl MobileAccountManager {
                     guard.discovered_stun_ports,
                     guard.discovered_quic_port,
                     guard.discovered_cert_pem.as_deref(),
-                    guard.discovered_nat_discovery.clone(),
+                    guard.discovered_nat_discovery.as_ref(),
                 )
             };
-        let mut hint = CustomRelayHint::from_stun_ports(relay_url.as_deref(), stun_ports);
-        hint.extra_root_certs_der = parse_pem_certs_to_der(cert_pem);
-        if let Some(nat) = nat_discovery.as_ref() {
-            for site in &nat.stun_sites {
-                let host = reqwest::Url::parse(site.host.trim())
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_owned))
-                    .unwrap_or_else(|| site.host.trim().to_owned());
-                if !host.is_empty() {
-                    hint.add_stun_site_with_discovery(
-                        &site.id,
-                        &host,
-                        site.ports,
-                        site.supports_rfc5780,
-                    );
-                }
-            }
-            if let Some(url) = relay_url.as_deref()
-                && let Some(qad) = nat.qad_endpoints.iter().find(|entry| {
-                    entry.relay_url.trim().trim_end_matches('/').eq_ignore_ascii_case(
-                        url.trim().trim_end_matches('/'),
-                    )
-                })
-                && qad.udp_port > 0
-            {
-                let advertised = if qad.advertised_url.trim().is_empty() {
-                    url
-                } else {
-                    &qad.advertised_url
-                };
-                hint.set_qad_configured_from_relay_url(url, advertised, qad.udp_port);
-            }
-        }
-        apply_legacy_qad(&mut hint, relay_url.as_deref(), quic_port);
+        let hint = discovery_hint(
+            relay_url.as_deref(),
+            stun_ports,
+            quic_port,
+            cert_pem,
+            nat_discovery,
+        );
         (relay_url, hint)
     }
 

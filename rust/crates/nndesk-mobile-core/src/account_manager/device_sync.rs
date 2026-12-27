@@ -22,7 +22,7 @@ use crate::{
     error::MobileError,
     server_client::{
         ControllerRegisterOutcome, MobileServerClient, RegisterControllerRequest, ServerAuthDto,
-        ServerHealthDto, parse_pem_certs_to_der,
+        ServerHealthDto, ServerNatDiscoveryDto, parse_pem_certs_to_der,
     },
     types::default_mobile_device_name,
 };
@@ -33,6 +33,7 @@ type StagedHealthMetadata = (
     Option<u16>,
     Option<[u16; 2]>,
     Option<String>,
+    Option<ServerNatDiscoveryDto>,
 );
 
 impl MobileAccountManager {
@@ -68,6 +69,7 @@ impl MobileAccountManager {
             .await
     }
 
+    /// 将设备对账和凭据持久化收敛到代次锁内，避免在途同步覆盖新账号或较新的健康发现。
     async fn sync_devices_with_account(
         &self,
         mut stored: StoredMobileAccount,
@@ -186,23 +188,14 @@ impl MobileAccountManager {
         }
 
         let now = Utc::now();
-        let mut peer_hints = HashMap::new();
         let mut trusted_host_endpoints = HashSet::new();
         let mut persisted_trusted = Vec::new();
         for host in &hosts {
             let ep_str = host.endpoint_id.as_str().to_owned();
             if !legacy_mode {
                 trusted_host_endpoints.insert(ep_str.clone());
-                persisted_trusted.push(ep_str.clone());
+                persisted_trusted.push(ep_str);
             }
-            peer_hints.insert(
-                ep_str,
-                PeerAddress {
-                    endpoint_id: host.endpoint_id.clone(),
-                    direct_addrs: host.direct_addrs.clone(),
-                    relay_url: host.relay_url.clone().or_else(|| stored.relay_url.clone()),
-                },
-            );
         }
         let cloud_host_endpoints = hosts
             .iter()
@@ -226,6 +219,36 @@ impl MobileAccountManager {
                 reason: "账号会话已切换或退出，已丢弃过期同步结果".to_owned(),
             });
         }
+        // 同步开始后健康刷新可能已经提交；普通同步不得用旧快照覆盖较新的发现信息。
+        if !is_login_commit {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(current) = guard.session.as_ref().filter(|current| {
+                current.token == updated.token
+                    && same_server_url(&current.server_url, &updated.server_url)
+            }) {
+                updated.relay_url.clone_from(&current.relay_url);
+                updated.relay_quic_port = current.relay_quic_port;
+                updated.relay_stun_ports = current.relay_stun_ports;
+                updated
+                    .relay_quic_cert_pem
+                    .clone_from(&current.relay_quic_cert_pem);
+                updated.nat_discovery.clone_from(&current.nat_discovery);
+            }
+        }
+        // 主机未单独通告中继时，使用提交时最新的同服中继，而非同步开始时的快照。
+        let peer_hints: HashMap<_, _> = hosts
+            .iter()
+            .map(|host| {
+                (
+                    host.endpoint_id.as_str().to_owned(),
+                    PeerAddress {
+                        endpoint_id: host.endpoint_id.clone(),
+                        direct_addrs: host.direct_addrs.clone(),
+                        relay_url: host.relay_url.clone().or_else(|| updated.relay_url.clone()),
+                    },
+                )
+            })
+            .collect();
         self.persist_synced_account(&scope, &hosts, &updated, now)
             .await?;
 
@@ -236,6 +259,7 @@ impl MobileAccountManager {
             guard.discovered_relay_url = updated.relay_url.clone();
             guard.discovered_quic_port = updated.relay_quic_port;
             guard.discovered_stun_ports = updated.relay_stun_ports;
+            guard.discovered_nat_discovery = updated.nat_discovery.clone();
             guard.discovered_cert_pem = updated.relay_quic_cert_pem.clone();
             guard.legacy_server_mode = updated.legacy_server_mode;
             guard.synced_host_count = updated.synced_host_count;
@@ -267,7 +291,7 @@ impl MobileAccountManager {
         err
     }
 
-    /// 只暂存鉴权凭据和健康元数据；不修改 guard.session、discovered_*，也不提前写 Vault。
+    /// 暂存鉴权与完整健康发现；只有后续同步提交成功才替换会话和 Vault。
     pub(super) async fn stage_authenticated_account(
         &self,
         clean_url: &str,
@@ -287,6 +311,7 @@ impl MobileAccountManager {
                 health.relay_quic_port,
                 health.relay_stun_ports,
                 health.relay_quic_cert_pem,
+                health.nat_discovery,
             ),
             Err(_) => self.staged_health_fallback(clean_url),
         };
@@ -295,7 +320,8 @@ impl MobileAccountManager {
                 reason: "账号会话已切换或退出，已丢弃过期登录健康结果".to_owned(),
             });
         }
-        let (relay_url, relay_quic_port, relay_stun_ports, relay_quic_cert_pem) = metadata;
+        let (relay_url, relay_quic_port, relay_stun_ports, relay_quic_cert_pem, nat_discovery) =
+            metadata;
         let user_id = auth.user.id;
         let username = auth.user.username;
         Ok(StoredMobileAccount {
@@ -307,6 +333,7 @@ impl MobileAccountManager {
             relay_quic_port,
             relay_stun_ports,
             relay_quic_cert_pem,
+            nat_discovery,
             legacy_server_mode: false,
             synced_host_count: 0,
             last_synced_unix_secs: None,
@@ -323,8 +350,9 @@ impl MobileAccountManager {
                 session.relay_quic_port,
                 session.relay_stun_ports,
                 session.relay_quic_cert_pem.clone(),
+                session.nat_discovery.clone(),
             ),
-            Some(_) => (None, None, None, None),
+            Some(_) => (None, None, None, None, None),
             None if guard
                 .discovered_server_url
                 .as_deref()
@@ -335,13 +363,14 @@ impl MobileAccountManager {
                     guard.discovered_quic_port,
                     guard.discovered_stun_ports,
                     guard.discovered_cert_pem.clone(),
+                    guard.discovered_nat_discovery.clone(),
                 )
             }
-            None => (None, None, None, None),
+            None => (None, None, None, None, None),
         }
     }
 
-    /// 更新健康探测结果；跨服、过期代次的响应绝不覆盖当前会话的 discovered_* 或 Vault。
+    /// 更新并持久化完整健康发现；跨服、过期代次的响应绝不覆盖当前会话。
     pub(super) async fn record_health_metadata_and_persist(
         &self,
         health: &ServerHealthDto,
@@ -375,12 +404,14 @@ impl MobileAccountManager {
                 && (sess.relay_url != health.relay_url
                     || sess.relay_quic_port != health.relay_quic_port
                     || sess.relay_stun_ports != health.relay_stun_ports
-                    || sess.relay_quic_cert_pem != health.relay_quic_cert_pem)
+                    || sess.relay_quic_cert_pem != health.relay_quic_cert_pem
+                    || sess.nat_discovery != health.nat_discovery)
             {
                 sess.relay_url = health.relay_url.clone();
                 sess.relay_quic_port = health.relay_quic_port;
                 sess.relay_stun_ports = health.relay_stun_ports;
                 sess.relay_quic_cert_pem = health.relay_quic_cert_pem.clone();
+                sess.nat_discovery = health.nat_discovery.clone();
                 Some(sess.clone())
             } else {
                 None

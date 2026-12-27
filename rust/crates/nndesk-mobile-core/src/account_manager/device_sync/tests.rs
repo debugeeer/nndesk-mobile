@@ -2,6 +2,8 @@
 //!
 //! @author kongweiguang
 
+mod nat_discovery;
+
 use std::{
     future::Future,
     io::{Read, Write},
@@ -294,6 +296,7 @@ pub(crate) fn manager_with_name_store(
     manager_with(repo, vault).with_local_device_name_store(store)
 }
 
+/// 默认使用旧版会话记录，确保新增 NAT 字段保持向后兼容。
 pub(crate) fn account() -> StoredMobileAccount {
     StoredMobileAccount {
         server_url: "https://a.example".to_owned(),
@@ -304,6 +307,7 @@ pub(crate) fn account() -> StoredMobileAccount {
         relay_quic_port: Some(7842),
         relay_stun_ports: Some([3478, 3479]),
         relay_quic_cert_pem: None,
+        nat_discovery: None,
         legacy_server_mode: false,
         synced_host_count: 0,
         last_synced_unix_secs: None,
@@ -494,6 +498,7 @@ fn stale_health_generation_cannot_restore_state_after_logout() {
     assert!(guard.discovered_relay_url.is_none());
 }
 
+/// 跨服探测不得污染当前会话与后续注册的中继提示。
 #[test]
 fn cross_server_health_metadata_cannot_replace_active_session_relay() {
     let repo = Arc::new(FakeDeviceRepo::default());
@@ -543,7 +548,7 @@ fn cross_server_health_metadata_cannot_replace_active_session_relay() {
     );
     assert_eq!(
         manager.staged_health_fallback("https://b.example"),
-        (None, None, None, None)
+        (None, None, None, None, None)
     );
 
     let staged_b = StoredMobileAccount {

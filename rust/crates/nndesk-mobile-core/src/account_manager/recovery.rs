@@ -9,7 +9,7 @@ use crate::error::MobileError;
 
 impl MobileAccountManager {
     /// 冷启动阶段从加密保险库同步预热已保存的账号登录态与上次校验通过的同账号免密主机集合（零网络 I/O）。
-    /// 在同一状态锁下恢复中继地址和端口，保持离线时的提示一致。
+    /// 在同一状态锁下恢复中继和 NAT 发现数据，保持离线时的提示一致。
     pub async fn hydrate_cached_session_from_vault(&self) -> bool {
         let Ok(Some(raw)) = self.vault.load_secret(MOBILE_ACCOUNT_VAULT_KEY).await else {
             return false;
@@ -25,6 +25,7 @@ impl MobileAccountManager {
         guard.discovered_server_url = Some(stored.server_url.clone());
         guard.discovered_quic_port = stored.relay_quic_port;
         guard.discovered_stun_ports = stored.relay_stun_ports;
+        guard.discovered_nat_discovery = stored.nat_discovery.clone();
         guard.discovered_cert_pem = stored.relay_quic_cert_pem.clone();
         guard.legacy_server_mode = stored.legacy_server_mode;
         guard.synced_host_count = stored.synced_host_count;

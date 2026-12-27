@@ -264,7 +264,10 @@ impl TransportEndpoint for MobileTransportHub {
         target: PeerAddress,
         deadline: Instant,
     ) -> Result<Box<dyn PeerTransport>, AppError> {
-        let transport = self.current_transport().connect_peer(target, deadline).await?;
+        let transport = self
+            .current_transport()
+            .connect_peer(target, deadline)
+            .await?;
         transport.set_p2p_traversal_resource_limit(
             nndesk_domain::TraversalResourceLimit::MOBILE_DEFAULT,
         );
