@@ -656,7 +656,7 @@ fn late_topologies_after_ui_ttl_expiry_still_reconcile_attach_restore_and_reatta
         .await;
         let _ = h_restore.session.disconnect("done".to_owned()).await;
 
-        // 3. 迟到两段式重挂卸载完成：UI 已超时解锁，旧屏消失后仍发出新分辨率 Attach 并最终切屏。
+        // 3. 迟到两段式重挂卸载完成（Exclusive -> Extend）：UI 已超时解锁，旧独占屏消失后仍发出新扩展屏 Attach 并最终切屏。
         Arc::clone(&h_reattach.session)
             .set_adaptive_mobile_display_mode(true, true, 1080, 2400, 60)
             .await
@@ -684,7 +684,7 @@ fn late_topologies_after_ui_ttl_expiry_still_reconcile_attach_restore_and_reatta
             .session
             .set_adaptive_pending_ttl_for_test(Duration::from_millis(80));
         Arc::clone(&h_reattach.session)
-            .set_adaptive_mobile_display_mode(true, true, 2160, 2400, 60)
+            .set_adaptive_mobile_display_mode(true, false, 2160, 2400, 60)
             .await
             .unwrap();
         let _ = wait_for_control(
@@ -701,11 +701,11 @@ fn late_topologies_after_ui_ttl_expiry_still_reconcile_attach_restore_and_reatta
         .await;
         h_reattach
             .from_host_tx
-            .send(ControlMessage::DisplayTopology(vec![physical]))
+            .send(ControlMessage::DisplayTopology(vec![physical.clone()]))
             .unwrap();
         let msg = wait_for_control(
             &mut h_reattach.to_host_rx,
-            |m| matches!(m, ControlMessage::AttachVirtualDisplay { slot: 0, .. }),
+            |m| matches!(m, ControlMessage::AttachVirtualDisplay { .. }),
             "late detach completion after TTL expiry must still dispatch Reattach",
         )
         .await;
@@ -718,16 +718,149 @@ fn late_topologies_after_ui_ttl_expiry_still_reconcile_attach_restore_and_reatta
         );
         h_reattach
             .from_host_tx
-            .send(ControlMessage::DisplayTopology(vec![make_display(
-                0, true, true, width, height,
-            )]))
+            .send(ControlMessage::DisplayTopology(vec![
+                physical,
+                make_display(2, true, false, width, height),
+            ]))
             .unwrap();
         let _ = wait_for_control(
             &mut h_reattach.to_host_rx,
-            |m| matches!(m, ControlMessage::SwitchDisplay { display_id: 0 }),
-            "expected switch to reattached display 0",
+            |m| matches!(m, ControlMessage::SwitchDisplay { display_id: 2 }),
+            "expected switch to reattached extend display 2",
         )
         .await;
         let _ = h_reattach.session.disconnect("done".to_owned()).await;
+    });
+}
+
+#[test]
+fn exclusive_in_place_resize_skips_detach_reconciles_late_topology_and_recovers_on_reject() {
+    let physical = make_display(1, false, true, 1920, 1080);
+    let mut h = start_windows_vdd_session(vec![physical], 1, false);
+    block_on_current_thread(async {
+        // 1. 首次挂载独占虚拟屏（外屏竖屏）
+        Arc::clone(&h.session)
+            .set_adaptive_mobile_display_mode(true, true, 1080, 2400, 60)
+            .await
+            .unwrap();
+        let init_msg = wait_for_control(
+            &mut h.to_host_rx,
+            |m| matches!(m, ControlMessage::AttachVirtualDisplay { slot: 0, .. }),
+            "expected initial exclusive attach on slot 0",
+        )
+        .await;
+        let ControlMessage::AttachVirtualDisplay {
+            width: old_w,
+            height: old_h,
+            ..
+        } = init_msg
+        else {
+            unreachable!();
+        };
+        h.from_host_tx
+            .send(ControlMessage::DisplayTopology(vec![make_display(
+                0, true, true, old_w, old_h,
+            )]))
+            .unwrap();
+        let _ = wait_for_control(
+            &mut h.to_host_rx,
+            |m| matches!(m, ControlMessage::SwitchDisplay { display_id: 0 }),
+            "expected initial switch to display 0",
+        )
+        .await;
+        wait_for_snapshot(
+            &h.session,
+            |s| {
+                s.adaptive_display_enabled
+                    && s.adaptive_display_exclusive
+                    && !s.adaptive_display_pending
+            },
+            "initial exclusive attach should settle",
+        )
+        .await;
+
+        // 2. Exclusive -> Exclusive 原地改分辨率：不发 Detach，直接发 AttachVirtualDisplay(slot=0)
+        h.session
+            .set_adaptive_pending_ttl_for_test(Duration::from_millis(80));
+        Arc::clone(&h.session)
+            .set_adaptive_mobile_display_mode(true, true, 2160, 2400, 60)
+            .await
+            .unwrap();
+        let resize_msg = wait_for_control(
+            &mut h.to_host_rx,
+            |m| {
+                assert!(
+                    !matches!(m, ControlMessage::DetachVirtualDisplay { .. }),
+                    "Exclusive -> Exclusive in-place resize must not send DetachVirtualDisplay"
+                );
+                matches!(m, ControlMessage::AttachVirtualDisplay { slot: 0, .. })
+            },
+            "expected direct in-place AttachVirtualDisplay on slot 0",
+        )
+        .await;
+        let ControlMessage::AttachVirtualDisplay {
+            width: new_w,
+            height: new_h,
+            ..
+        } = resize_msg
+        else {
+            unreachable!();
+        };
+        assert_ne!((old_w, old_h), (new_w, new_h));
+
+        // 3. 旧分辨率拓扑不得提前确认完成
+        h.from_host_tx
+            .send(ControlMessage::DisplayTopology(vec![make_display(
+                0, true, true, old_w, old_h,
+            )]))
+            .unwrap();
+        // UI TTL 超时解锁后，迟到的新分辨率拓扑仍应触发 SwitchDisplay(0) 收敛
+        wait_for_snapshot(
+            &h.session,
+            |s| !s.adaptive_display_pending,
+            "in-place resize UI pending should unlock after TTL",
+        )
+        .await;
+        h.from_host_tx
+            .send(ControlMessage::DisplayTopology(vec![make_display(
+                0, true, true, new_w, new_h,
+            )]))
+            .unwrap();
+        let _ = wait_for_control(
+            &mut h.to_host_rx,
+            |m| matches!(m, ControlMessage::SwitchDisplay { display_id: 0 }),
+            "late new-resolution topology after TTL must still switch to display 0",
+        )
+        .await;
+
+        // 4. 再次发起 Exclusive -> Exclusive 原地改分辨率并收到异步拒绝：必须保留原独占屏状态而不清空
+        Arc::clone(&h.session)
+            .set_adaptive_mobile_display_mode(true, true, 1080, 2400, 60)
+            .await
+            .unwrap();
+        let _ = wait_for_control(
+            &mut h.to_host_rx,
+            |m| matches!(m, ControlMessage::AttachVirtualDisplay { slot: 0, .. }),
+            "expected second in-place resize attach",
+        )
+        .await;
+        h.from_host_tx
+            .send(ControlMessage::SystemControlAck {
+                action: nndesk_protocol::SystemControlKind::AttachVirtualDisplay,
+                accepted: false,
+                detail: Some("mock resize rejected".to_owned()),
+            })
+            .unwrap();
+        wait_for_snapshot(
+            &h.session,
+            |s| {
+                s.adaptive_display_enabled
+                    && s.adaptive_display_exclusive
+                    && !s.adaptive_display_pending
+            },
+            "rejected in-place resize must preserve previously confirmed exclusive display",
+        )
+        .await;
+        let _ = h.session.disconnect("done".to_owned()).await;
     });
 }

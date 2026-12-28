@@ -81,9 +81,8 @@ internal fun SessionWindowFitAutoSyncEffect(
 }
 
 /**
- * 监听横竖屏/折叠屏内外屏画布尺寸变化：当「自适应手机屏幕比例（扩展副屏）」处于激活且非过渡态时，
- * 经 `350ms` 防抖自动按最新屏幕比例重同步虚拟屏分辨率；独占超级屏跳过自动卸载重挂，
- * 避免频繁触发 Windows `MttVDD` PnP 重排与物理屏闪烁。
+ * 监听横竖屏/折叠屏内外屏画布尺寸变化：当「自适应手机屏幕比例」（扩展或独占超级屏）处于激活且非过渡态时，
+ * 经 `350ms` 防抖自动按最新屏幕比例重同步虚拟屏分辨率（宿主机优先原地秒切，不卸载虚拟屏）。
  */
 @Composable
 internal fun SessionAdaptiveDisplayAutoSyncEffect(
@@ -111,21 +110,29 @@ internal fun SessionAdaptiveDisplayAutoSyncEffect(
         0 to 0
     }
     val targetHz = deviceMaxRefreshHz.roundToInt().coerceIn(30, 120)
-    var lastSyncedTarget by remember { mutableStateOf<Triple<Int, Int, Boolean>?>(null) }
+    var lastSyncedTarget by remember { mutableStateOf<List<Int>?>(null) }
 
     LaunchedEffect(enabled, exclusive, pending, supportsVirtualDisplay, canMutate, hasValidSize, targetW, targetH, targetHz) {
-        if (!enabled || exclusive || !supportsVirtualDisplay || !canMutate) {
+        if (!enabled || !supportsVirtualDisplay || !canMutate) {
             lastSyncedTarget = null
             return@LaunchedEffect
         }
-        if (pending || !hasValidSize) {
+        if (!hasValidSize) {
             return@LaunchedEffect
         }
-        val current = Triple(targetW, targetH, exclusive)
+        val current = listOf(targetW, targetH, targetHz, if (exclusive) 1 else 0)
         val prev = lastSyncedTarget
-        lastSyncedTarget = current
-        if (prev != null && prev != current && prev.third == exclusive) {
+        if (prev == null) {
+            // 首次开启即记录初始基线（即便仍在 pending），防止首次挂载期间旋转屏幕后误把新方向当作基线而漏同步。
+            lastSyncedTarget = current
+            return@LaunchedEffect
+        }
+        if (pending) {
+            return@LaunchedEffect
+        }
+        if (prev != current && prev[3] == current[3]) {
             delay(350L)
+            lastSyncedTarget = current
             controller.setPhoneAspectVirtualDisplay(
                 enabled = true,
                 widthPx = targetW,
@@ -133,6 +140,8 @@ internal fun SessionAdaptiveDisplayAutoSyncEffect(
                 refreshHz = targetHz,
                 exclusive = exclusive,
             )
+        } else {
+            lastSyncedTarget = current
         }
     }
 }
@@ -308,7 +317,7 @@ internal fun DisplayManagementSection(
             title = "自适应手机屏幕比例",
             subtitle = when {
                 uiState.phoneAspectVirtualDisplayPending && uiState.phoneAspectVirtualDisplayExclusive ->
-                    "正在切换 Windows 独占虚拟屏并收拢窗口…"
+                    "正在切换独占虚拟屏并收拢窗口…"
                 uiState.phoneAspectVirtualDisplayPending && !uiState.phoneAspectVirtualDisplayEnabled ->
                     "正在卸载独占虚拟屏并恢复物理显示器…"
                 uiState.phoneAspectVirtualDisplayPending ->
@@ -357,7 +366,7 @@ internal fun DisplayManagementSection(
                     text = if (uiState.phoneAspectVirtualDisplayPending && uiState.phoneAspectVirtualDisplayExclusive) {
                         "独占切换中…"
                     } else {
-                        "独占超级屏（仅 Win）"
+                        "独占超级屏"
                     },
                     selected = uiState.phoneAspectVirtualDisplayEnabled && uiState.phoneAspectVirtualDisplayExclusive,
                     enabled = canMutate && !uiState.phoneAspectVirtualDisplayPending,
@@ -375,7 +384,7 @@ internal fun DisplayManagementSection(
                 )
             }
             Text(
-                text = "独占模式会先卸载已有扩展虚拟屏、关闭物理显示器并把窗口自动收拢到虚拟屏；断开时按被控端策略恢复物理屏。",
+                text = "Windows 独占模式会关闭物理显示器并将窗口收拢到虚拟屏，折叠/转屏优先原地改分辨率；退出时自动恢复物理屏。",
                 style = typography.micro,
                 color = colors.subtle,
             )

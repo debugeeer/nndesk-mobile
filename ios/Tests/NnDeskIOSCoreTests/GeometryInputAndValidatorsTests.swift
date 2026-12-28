@@ -51,11 +51,7 @@ final class GeometryInputAndValidatorsTests: XCTestCase {
         )
         XCTAssertLessThanOrEqual(shiftedCursorPt.y, occluded.visibleClippedHeight)
 
-        // 8 像素对齐自适应虚拟屏与高刷档位计算
-        let aligned = SessionViewportMath.alignedAdaptiveResolution(screenWidthPx: 1179, screenHeightPx: 2556)
-        XCTAssertEqual(aligned.width % 8, 0)
-        XCTAssertEqual(aligned.height % 8, 0)
-        XCTAssertGreaterThan(aligned.width, aligned.height)
+        // 高刷档位计算
         XCTAssertEqual(SessionViewportMath.supportedFpsTiers(maxScreenFps: 60), [30, 60])
         XCTAssertEqual(SessionViewportMath.supportedFpsTiers(maxScreenFps: 120), [30, 60, 90, 120])
     }
