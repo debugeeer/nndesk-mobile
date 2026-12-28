@@ -60,6 +60,8 @@ pub struct AdaptiveDisplayState {
     /// 两段式重挂前保存的旧独占标志与旧请求，用于异步 `DetachVirtualDisplay` 被拒绝时无损回滚。
     pub reattach_prev_exclusive: bool,
     pub reattach_prev_request: Option<AdaptiveDisplayRequest>,
+    /// 退出独占模式等待卸载确认前保存的旧请求，用于异步 `DetachVirtualDisplay` 被拒绝时无损恢复独占态。
+    pub restore_prev_request: Option<AdaptiveDisplayRequest>,
     /// 过渡态自动解锁截止时间，防止丢拓扑或无头主机导致过渡态永久锁死 UI。
     pub pending_deadline: Option<Instant>,
     /// UI 过渡态定时器代次：每次进入或续期 pending 状态时递增，使过期定时器自动失效。
@@ -153,6 +155,9 @@ impl AdaptiveDisplayState {
     }
 
     /// 开始一次挂载请求：记录参数、原物理屏与已存在虚拟屏，等待拓扑回报新屏。
+    ///
+    /// 独占原地改分辨率时，仅在当前 `virtual_display_id` 仍为已确认状态时更新 `pre_resize_request`；
+    /// 若上一次改分辨率尚未确认（例如 UI TTL 到期后再次发起缩放），优先保留原有的已确认请求，避免回滚到未确认分辨率。
     pub fn begin_request(
         &mut self,
         request: AdaptiveDisplayRequest,
@@ -166,7 +171,11 @@ impl AdaptiveDisplayState {
             None
         };
         let prev_req = if was_exclusive_resize && confirmed_vid.is_some() {
-            self.request.or(self.pre_resize_request)
+            if self.virtual_display_id.is_some() {
+                self.request.or(self.pre_resize_request)
+            } else {
+                self.pre_resize_request.or(self.request)
+            }
         } else {
             None
         };
@@ -178,6 +187,7 @@ impl AdaptiveDisplayState {
         self.pending_restore_physical = false;
         self.pending_reattach = None;
         self.detaching_virtual_display_id = None;
+        self.restore_prev_request = None;
         self.arm_pending_deadline(ADAPTIVE_PENDING_TTL);
         self.resync_pending = false;
         self.request = Some(request);
@@ -252,6 +262,7 @@ impl AdaptiveDisplayState {
             }
             self.pending_restore_physical = false;
             self.detaching_virtual_display_id = None;
+            self.restore_prev_request = None;
             self.clear_pending_deadline();
             let physical: Vec<&DisplayDescriptor> =
                 displays.iter().filter(|d| !d.is_virtual).collect();
@@ -436,6 +447,7 @@ impl AdaptiveDisplayState {
             self.pending_restore_physical = false;
             self.pending_reattach = None;
             self.detaching_virtual_display_id = None;
+            self.restore_prev_request = None;
             self.clear_pending_deadline();
             self.resync_pending = false;
             self.known_virtual_ids.clear();
@@ -447,6 +459,7 @@ impl AdaptiveDisplayState {
         self.pending_restore_physical = false;
         self.pending_reattach = None;
         self.detaching_virtual_display_id = None;
+        self.restore_prev_request = None;
         self.clear_pending_deadline();
         self.clear_resize_context();
         self.resync_pending = false;
@@ -455,13 +468,23 @@ impl AdaptiveDisplayState {
         true
     }
 
-    /// 被控端拒绝卸载虚拟屏时清除恢复等待或两段式重挂过渡态，防止过渡态卡死。
+    /// 被控端拒绝卸载虚拟屏时清除恢复等待或两段式重挂过渡态，防止过渡态卡死；
+    /// 若在退出独占等待恢复期间被拒绝且存在待卸载虚拟屏 ID，则恢复独占活跃态与原请求，避免与宿主状态失同步。
     pub fn on_detach_rejected(&mut self) -> bool {
         if self.pending_restore_physical {
+            let prev_vid = self.detaching_virtual_display_id.take();
+            let prev_req = self.restore_prev_request.take();
             self.pending_restore_physical = false;
-            self.detaching_virtual_display_id = None;
             self.clear_pending_deadline();
             self.clear_resize_context();
+            if let Some(vid) = prev_vid {
+                self.enabled = true;
+                self.exclusive = true;
+                self.virtual_display_id = Some(vid);
+                if prev_req.is_some() {
+                    self.request = prev_req;
+                }
+            }
             return true;
         }
         if self.pending_reattach.is_some() {
@@ -491,6 +514,7 @@ impl AdaptiveDisplayState {
             self.pending_attach = false;
             self.pending_reattach = None;
             self.detaching_virtual_display_id = None;
+            self.restore_prev_request = None;
             self.clear_pending_deadline();
             self.clear_resize_context();
             self.resync_pending = true;
@@ -503,17 +527,30 @@ impl AdaptiveDisplayState {
         self.mark_exclusive_detached_for_restore_of(None);
     }
 
-    /// 指定真实待卸载虚拟屏 ID 进入独占恢复等待态（优先保留显式 ID，其次当前/改前活跃虚拟屏 ID）。
+    /// 指定真实待卸载虚拟屏 ID 进入独占恢复等待态（优先保留显式 ID，其次当前/改前活跃虚拟屏 ID），
+    /// 并缓存恢复前已确认请求供异步卸载被拒绝时回滚（重挂态优先 `reattach_prev_request`，未确认原地缩放态优先 `pre_resize_request`）。
     pub fn mark_exclusive_detached_for_restore_of(&mut self, detaching_vid: Option<u16>) {
         let target_vid = detaching_vid
             .or(self.virtual_display_id)
             .or(self.pre_resize_vid)
             .or(self.detaching_virtual_display_id);
+        let prev_req = if self.pending_reattach.is_some() {
+            self.reattach_prev_request
+                .or(self.pre_resize_request)
+                .or(self.request)
+        } else if self.virtual_display_id.is_some() {
+            self.request.or(self.pre_resize_request)
+        } else {
+            self.pre_resize_request.or(self.request)
+        };
         self.enabled = false;
         self.exclusive = false;
         self.pending_attach = false;
         self.pending_reattach = None;
+        self.reattach_prev_exclusive = false;
+        self.reattach_prev_request = None;
         self.detaching_virtual_display_id = target_vid;
+        self.restore_prev_request = prev_req;
         self.resync_pending = false;
         self.request = None;
         self.virtual_display_id = None;
@@ -539,6 +576,7 @@ impl AdaptiveDisplayState {
         self.pending_attach = false;
         self.pending_restore_physical = false;
         self.pending_reattach = None;
+        self.restore_prev_request = None;
         self.clear_pending_deadline();
         self.clear_resize_context();
         self.resync_pending = false;
@@ -558,6 +596,7 @@ impl AdaptiveDisplayState {
                 self.pending_attach = false;
                 self.pending_reattach = None;
                 self.detaching_virtual_display_id = None;
+                self.restore_prev_request = None;
                 self.clear_pending_deadline();
                 self.clear_resize_context();
                 self.virtual_display_id = None;
