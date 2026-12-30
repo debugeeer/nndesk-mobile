@@ -239,6 +239,19 @@ public struct LinkDiagnosisSnapshot: Equatable, Hashable, Sendable {
     }
 }
 
+/// 被控端返回的结构化同账号会话占用冲突详情，用于决定是否展示「确认接管」操作。
+public struct SessionTakeoverConflictInfo: Equatable, Sendable {
+    public let holderName: String
+    public let takeoverAllowed: Bool
+    public let reason: String
+
+    public init(holderName: String, takeoverAllowed: Bool, reason: String) {
+        self.holderName = holderName
+        self.takeoverAllowed = takeoverAllowed
+        self.reason = reason
+    }
+}
+
 /// 远控会话中断/失败卡片的可操作诊断展示模型。
 public struct SessionFailurePresentation: Equatable, Sendable {
     public let isLockScreenOrAccessDenied: Bool
@@ -263,6 +276,18 @@ public struct SessionFailurePresentation: Equatable, Sendable {
 
     public static func from(lastError: String?) -> SessionFailurePresentation {
         let trimmed = lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let wasTakenOver = trimmed.contains("已被您的另一台设备")
+            || (trimmed.contains("会话") && trimmed.contains("已被") && trimmed.contains("接管"))
+        if wasTakenOver {
+            return SessionFailurePresentation(
+                isLockScreenOrAccessDenied: true,
+                symbolName: "person.2.fill",
+                title: "会话已被其他设备接管",
+                message: "\(trimmed)\n已停止自动重连，避免与另一台设备互相抢占；如需取回控制权可点击重新连接。",
+                detail: nil
+            )
+        }
+
         let lower = trimmed.lowercased()
         let isAccessDenied = lower.contains("0x80070005")
             || lower.contains("e_accessdenied")
@@ -314,6 +339,8 @@ public struct SessionConnectRequest: Equatable, Sendable {
     public var maxScreenFps: Int32
     /// 仅推断凭据允许协商；确认获胜方法后必须清零，避免重连再次尝试旧 PIN。
     public var allowUnattendedFallback: Bool
+    /// 经用户在冲突弹窗显式确认后设为 `true`，向被控端发送 `SessionTakeoverRequest` 接管同账号活跃会话。
+    public var forceTakeover: Bool
 
     public init(
         ticketOrEndpoint: String,
@@ -328,7 +355,8 @@ public struct SessionConnectRequest: Equatable, Sendable {
         targetFps: Int32 = 60,
         audioEnabled: Bool = true,
         maxScreenFps: Int32 = 120,
-        allowUnattendedFallback: Bool = false
+        allowUnattendedFallback: Bool = false,
+        forceTakeover: Bool = false
     ) {
         self.ticketOrEndpoint = ticketOrEndpoint
         self.deviceId = deviceId
@@ -343,5 +371,6 @@ public struct SessionConnectRequest: Equatable, Sendable {
         self.audioEnabled = audioEnabled
         self.maxScreenFps = maxScreenFps
         self.allowUnattendedFallback = allowUnattendedFallback
+        self.forceTakeover = forceTakeover
     }
 }

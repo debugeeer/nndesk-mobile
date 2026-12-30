@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import com.nndesk.mobile.bridge.RemoteMouseButton
 import com.nndesk.mobile.bridge.RemoteSessionController
 import com.nndesk.mobile.bridge.SessionLifecyclePhase
+import com.nndesk.mobile.bridge.SessionTakeoverConflictUi
 import com.nndesk.mobile.theme.NnDeskTheme
 import kotlin.math.roundToInt
 
@@ -365,6 +366,8 @@ internal fun SessionLifecycleStateCardOverlay(
     errorMessage: String?,
     onRetry: () -> Unit,
     onCancelOrExit: () -> Unit,
+    takeoverConflict: SessionTakeoverConflictUi? = null,
+    onConfirmTakeover: () -> Unit = onRetry,
 ) {
     val colors = NnDeskTheme.colors
     val typography = NnDeskTheme.typography
@@ -403,13 +406,52 @@ internal fun SessionLifecycleStateCardOverlay(
             verticalArrangement = Arrangement.spacedBy(metrics.md),
         ) {
             if (phase == SessionLifecyclePhase.FAILED) {
+                val activeConflict = takeoverConflict
+                val allowTakeover = activeConflict?.takeoverAllowed == true
+                val rawError = errorMessage?.trim().orEmpty()
+                val wasTakenOver = activeConflict == null && (
+                    rawError.contains("已被您的另一台设备") ||
+                        (rawError.contains("会话") && rawError.contains("已被") && rawError.contains("接管"))
+                )
+                val titleText = when {
+                    activeConflict != null -> "会话已被其他设备占用"
+                    wasTakenOver -> "会话已被其他设备接管"
+                    else -> "连接未能建立"
+                }
+                val bodyText = when {
+                    activeConflict != null && allowTakeover -> {
+                        val holder = activeConflict.holderName.trim()
+                        val headline = if (holder.isNotEmpty()) {
+                            "设备「$holder」正在控制此电脑，是否接管当前远控会话？"
+                        } else {
+                            "当前有另一台同账号设备正在控制此电脑，是否接管当前远控会话？"
+                        }
+                        "$headline\n接管后将优雅断开原设备的控制，并自动释放其占用的独占虚拟屏。"
+                    }
+                    activeConflict != null -> {
+                        val holder = activeConflict.holderName.trim()
+                        val cleanReason = activeConflict.reason.trim()
+                        val hasReadableReason =
+                            cleanReason.isNotEmpty() && !cleanReason.contains("SessionConflict")
+                        if (holder.isNotEmpty()) {
+                            val base = "设备「$holder」正在占用此电脑的交互桌面，当前策略不允许接管。"
+                            if (hasReadableReason) "$base\n$cleanReason" else base
+                        } else if (hasReadableReason) {
+                            cleanReason
+                        } else {
+                            "当前会话已被占用，策略不允许接管。"
+                        }
+                    }
+                    wasTakenOver -> "$rawError\n已停止自动重连，避免与另一台设备互相抢占；如需取回控制权可点击重新连接。"
+                    else -> rawError.ifEmpty { "远端主机未响应或网络不可达，请检查设备在线状态后重试。" }
+                }
                 Text(
-                    text = "连接未能建立",
+                    text = titleText,
                     style = typography.heading,
                     color = colors.foreground,
                 )
                 Text(
-                    text = errorMessage?.takeIf { it.isNotBlank() } ?: "远端主机未响应或网络不可达，请检查设备在线状态后重试。",
+                    text = bodyText,
                     style = typography.body,
                     color = colors.muted,
                     textAlign = TextAlign.Center,
@@ -432,11 +474,18 @@ internal fun SessionLifecycleStateCardOverlay(
                             .heightIn(min = metrics.minTouchTarget)
                             .clip(shapes.ctrl)
                             .background(colors.accent)
-                            .clickable(role = Role.Button, onClick = onRetry)
+                            .clickable(
+                                role = Role.Button,
+                                onClick = if (allowTakeover) onConfirmTakeover else onRetry,
+                            )
                             .padding(horizontal = 18.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(text = "重新连接", style = typography.bodyMedium, color = colors.primaryForeground)
+                        Text(
+                            text = if (allowTakeover) "确认接管" else "重新连接",
+                            style = typography.bodyMedium,
+                            color = colors.primaryForeground,
+                        )
                     }
                 }
             } else {

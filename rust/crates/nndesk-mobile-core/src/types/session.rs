@@ -111,6 +111,9 @@ pub struct MobileConnectRequest {
     /// 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
     #[uniffi(default = false)]
     pub allow_unattended_fallback: bool,
+    /// 经用户在冲突弹窗显式确认后设为 `true`，向被控端发送 `SessionTakeoverRequest` 接管同账号活跃会话。
+    #[uniffi(default = false)]
+    pub force_takeover: bool,
 }
 
 /// 打开远程终端或双向文件传输的目标寻址描述（自动优先复用同节点活跃远控会话连接）。

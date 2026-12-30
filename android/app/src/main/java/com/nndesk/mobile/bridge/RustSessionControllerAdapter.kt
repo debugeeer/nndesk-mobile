@@ -289,7 +289,8 @@ internal class RustSessionControllerAdapter(
                 val previousJob = connectJob
                 connectJob = null
                 val previousSession = surfaceSlot.takeSessionWithAttachment()
-                lastConnectRequest = request
+                // 持久化的重连参数始终清零 forceTakeover，确保普通重连绝不隐式抢占其他设备会话。
+                lastConnectRequest = request.copy(forceTakeover = false)
                 previousJob to previousSession
             },
             resetTransform = { current ->
@@ -297,6 +298,7 @@ internal class RustSessionControllerAdapter(
                     phase = SessionLifecyclePhase.CONNECTING_TRANSPORT,
                     bannerMessage = null,
                     errorMessage = null,
+                    takeoverConflict = null,
                     reconnectAttempt = 0,
                     seenAdjustmentReasons = emptySet(),
                     pendingAdjustmentReasons = emptyList(),
@@ -385,8 +387,21 @@ internal class RustSessionControllerAdapter(
                     startElapsedTimer()
                 }
             }.onFailure { err ->
+                val conflict = (err as? com.nndesk.mobile.core.MobileException.SessionTakeoverConflict)
+                    ?: (err.cause as? com.nndesk.mobile.core.MobileException.SessionTakeoverConflict)
+                val conflictUi = conflict?.let {
+                    SessionTakeoverConflictUi(
+                        holderName = it.holderName,
+                        takeoverAllowed = it.takeoverAllowed,
+                        reason = it.reason,
+                    )
+                }
                 val committed = stateGate.updateIfLive(gen) {
-                    it.copy(phase = SessionLifecyclePhase.FAILED, errorMessage = readableError(err))
+                    it.copy(
+                        phase = SessionLifecyclePhase.FAILED,
+                        errorMessage = readableError(err),
+                        takeoverConflict = conflictUi,
+                    )
                 }
                 if (committed) {
                     onConnectionFailure(err)
@@ -762,7 +777,7 @@ internal class RustSessionControllerAdapter(
         releaseAllModifiers()
         val existing = rustSession
         if (existing == null || _state.value.phase == SessionLifecyclePhase.FAILED) {
-            startConnection(lastConnectRequest)
+            startConnection(lastConnectRequest.copy(forceTakeover = false))
             return
         }
         val gen = stateGate.currentGeneration()
@@ -774,12 +789,26 @@ internal class RustSessionControllerAdapter(
                         return@onSuccess
                     }
                     rememberConfirmedAuth(gen, snap)
-                    if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) startConnection(lastConnectRequest)
+                    if (stateGate.stateIfLive(gen)?.phase == SessionLifecyclePhase.FAILED) {
+                        startConnection(lastConnectRequest.copy(forceTakeover = false))
+                    }
                 }
                 .onFailure {
-                    if (stateGate.isLive(gen)) startConnection(lastConnectRequest)
+                    if (stateGate.isLive(gen)) startConnection(lastConnectRequest.copy(forceTakeover = false))
                 }
         }
+    }
+
+    /** 仅在当前处于允许接管的冲突终态时，以单次 `forceTakeover = true` 重新建连。 */
+    override fun reconnectWithTakeover() {
+        if (stateGate.isClosed()) return
+        val current = _state.value
+        if (current.phase != SessionLifecyclePhase.FAILED || current.takeoverConflict?.takeoverAllowed != true) {
+            return
+        }
+        resetCursorForNewGeneration()
+        releaseAllModifiers()
+        startConnection(lastConnectRequest.copy(forceTakeover = true))
     }
 
     /** 清除上一代形状与可见性，保留本地归一化坐标；触点涟漪由 View 独立持有，不受影响。 */
@@ -809,7 +838,13 @@ internal class RustSessionControllerAdapter(
                 connectJob = null
                 detached = surfaceSlot.closeAndTakeSession()
             },
-            closeTransform = { it.copy(phase = SessionLifecyclePhase.CLOSED, pendingAdjustmentReasons = emptyList()) },
+            closeTransform = {
+                it.copy(
+                    phase = SessionLifecyclePhase.CLOSED,
+                    pendingAdjustmentReasons = emptyList(),
+                    takeoverConflict = null,
+                )
+            },
         )
         if (!closedNow) return
         listenerRegistry.set(null)

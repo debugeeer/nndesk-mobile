@@ -5,8 +5,8 @@
 use std::{sync::Arc, time::Duration};
 
 use nndesk_application::{
-    AppError, ShutdownDeadline, ViewerConnectRequest, ViewerSessionOrchestrator,
-    ViewerSessionSnapshot,
+    AppError, ShutdownDeadline, ViewerConnectOptions, ViewerConnectRequest,
+    ViewerSessionOrchestrator, ViewerSessionSnapshot,
     ports::transport::{PeerTransport, TransportEndpoint},
     viewer::handshake::{recv_control_with_deadline, send_control_with_deadline},
 };
@@ -103,6 +103,7 @@ pub(crate) async fn connect_with_auth_strategy(
     mut request: ViewerConnectRequest,
     raw_credential: &str,
     allow_unattended_fallback: bool,
+    force_takeover: bool,
     deadline: ShutdownDeadline,
 ) -> Result<(ViewerSessionSnapshot, ViewerConnectRequest), AppError> {
     let should_probe = allow_unattended_fallback
@@ -127,7 +128,13 @@ pub(crate) async fn connect_with_auth_strategy(
         }
     }
 
-    let first = orchestrator.connect(request.clone(), deadline).await;
+    let first = orchestrator
+        .connect_with_options(
+            request.clone(),
+            ViewerConnectOptions { force_takeover },
+            deadline,
+        )
+        .await;
     match first {
         Ok(snapshot) => Ok((snapshot, request)),
         Err(first_err) => {

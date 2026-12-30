@@ -220,6 +220,7 @@ fn start_windows_vdd_session(
         audio_enabled: false,
         max_screen_fps: 60,
         allow_unattended_fallback: false,
+        force_takeover: false,
     };
     let session = block_on_current_thread(async {
         Arc::clone(&rt)

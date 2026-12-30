@@ -451,6 +451,8 @@ fun RemoteSessionScreen(
             errorMessage = uiState.errorMessage,
             onRetry = { controller.reconnect() },
             onCancelOrExit = ::gracefulExitSession,
+            takeoverConflict = uiState.takeoverConflict,
+            onConfirmTakeover = { controller.reconnectWithTakeover() },
         )
 
         // 第 8 层：毛玻璃控制中心抽屉

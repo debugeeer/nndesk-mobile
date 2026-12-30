@@ -16,6 +16,7 @@ enum LiveRustTypeMappers {
                  .PermissionDenied(let reason),
                  .NotFound(let reason),
                  .Conflict(let reason),
+                 .SessionTakeoverConflict(_, _, let reason),
                  .Network(let reason),
                  .Protocol(let reason),
                  .Storage(let reason),
@@ -40,6 +41,19 @@ enum LiveRustTypeMappers {
         default:
             return nil
         }
+    }
+
+    /// 提取结构化同账号会话占用冲突详情，供 `RemoteSessionStore` 决定是否展示「确认接管」操作。
+    static func extractTakeoverConflict(_ error: any Error) -> SessionTakeoverConflictInfo? {
+        guard let mobileErr = error as? MobileError else { return nil }
+        if case .SessionTakeoverConflict(let holderName, let takeoverAllowed, let reason) = mobileErr {
+            return SessionTakeoverConflictInfo(
+                holderName: holderName,
+                takeoverAllowed: takeoverAllowed,
+                reason: reason
+            )
+        }
+        return nil
     }
 
     static func toDeviceOs(_ os: MobileDeviceOs) -> DeviceOsKind {
@@ -321,7 +335,8 @@ enum LiveRustTypeMappers {
             targetFps: r.targetFps,
             audioEnabled: r.audioEnabled,
             maxScreenFps: r.maxScreenFps,
-            allowUnattendedFallback: r.allowUnattendedFallback
+            allowUnattendedFallback: r.allowUnattendedFallback,
+            forceTakeover: r.forceTakeover
         )
     }
 

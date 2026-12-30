@@ -161,6 +161,9 @@ interface RemoteSessionController {
     /** 手动立即触发断线重连。 */
     fun reconnect()
 
+    /** 经用户在冲突弹窗显式确认后，携带 `forceTakeover = true` 发起同账号接管重连。 */
+    fun reconnectWithTakeover() {}
+
     /**
      * 请求被控端启用高权限系统服务以解除 Windows UIPI / UAC 高权限窗口拦截（30s 超时自动复位）。
      * 默认空实现：预览/假控制器无需关心提权。

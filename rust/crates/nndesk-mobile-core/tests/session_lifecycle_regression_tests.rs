@@ -146,6 +146,7 @@ fn remote_session_closing_preserves_reason_and_transitions_to_failed() {
         audio_enabled: false,
         max_screen_fps: 60,
         allow_unattended_fallback: false,
+        force_takeover: false,
     };
 
     block_on_current_thread(async {
@@ -306,6 +307,7 @@ fn host_service_takeover_and_request_input_elevation_auto_reconnect_cleanly() {
         audio_enabled: false,
         max_screen_fps: 60,
         allow_unattended_fallback: false,
+        force_takeover: false,
     };
 
     block_on_current_thread(async {
@@ -474,6 +476,7 @@ fn network_switch_burst_auto_reconnects_without_session_error() {
         audio_enabled: false,
         max_screen_fps: 60,
         allow_unattended_fallback: false,
+        force_takeover: false,
     };
 
     block_on_current_thread(async {
@@ -639,6 +642,7 @@ fn network_auto_reconnect_fast_fails_on_auth_rejection() {
         audio_enabled: false,
         max_screen_fps: 60,
         allow_unattended_fallback: false,
+        force_takeover: false,
     };
 
     block_on_current_thread(async {
@@ -772,6 +776,7 @@ fn default_connect_request(ticket: String) -> MobileConnectRequest {
         audio_enabled: false,
         max_screen_fps: 60,
         allow_unattended_fallback: false,
+        force_takeover: false,
     }
 }
 
@@ -1259,6 +1264,91 @@ fn close_during_successful_recovery_skips_recovered_snapshot_emit() {
             phases.len(),
             listener.snapshots_at_close.load(Ordering::SeqCst),
             "closing during successful recovery must skip the trailing recovered emit_snapshot_changed, got phases={phases:?}"
+        );
+    });
+}
+
+#[test]
+fn session_taken_over_advertises_capability_and_suppresses_auto_reconnect() {
+    use nndesk_mobile_core::runtime::diagnostics::{
+        mobile_session_capabilities_ext, mobile_viewer_capabilities_ext,
+    };
+    use nndesk_protocol::FEAT_SAME_ACCOUNT_TAKEOVER;
+
+    assert_ne!(
+        mobile_session_capabilities_ext().feature_bits & FEAT_SAME_ACCOUNT_TAKEOVER,
+        0,
+        "活跃远控会话必须宣告 FEAT_SAME_ACCOUNT_TAKEOVER"
+    );
+    assert_eq!(
+        mobile_viewer_capabilities_ext().feature_bits & FEAT_SAME_ACCOUNT_TAKEOVER,
+        0,
+        "轻量免视频 RPC 连接不应宣告桌面接管位"
+    );
+
+    let (_dir, rt) = create_test_runtime("Android TakeoverVictimTest");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let host_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        host_rt.block_on(async move {
+            let (host_ep, ticket) = bind_loopback_host("Win11-TakeoverVictim").await;
+            ready_tx.send(ticket).unwrap();
+            let Ok(Ok(peer_box)) =
+                tokio::time::timeout(Duration::from_secs(10), host_ep.accept()).await
+            else {
+                return;
+            };
+            let peer: Arc<dyn PeerTransport> = Arc::from(peer_box);
+            complete_handshake(peer.as_ref()).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = peer
+                .send_control(&ControlMessage::SessionTakenOver {
+                    by_client_name: "Office-PC".to_owned(),
+                    reason: "会话已被您的另一台设备（Office-PC）接管".to_owned(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+    });
+
+    let ticket = ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let listener = Arc::new(RecordingSessionListener::default());
+
+    block_on_current_thread(async {
+        let session = Arc::clone(&rt)
+            .connect_session(default_connect_request(ticket), listener.clone())
+            .await
+            .expect("connect session");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if session.snapshot().phase == MobileSessionPhase::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let snap = session.snapshot();
+        assert_eq!(snap.phase, MobileSessionPhase::Failed);
+        assert!(
+            snap.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Office-PC") && e.contains("接管")),
+            "被接管原因必须原样保留在 snapshot.last_error，实际：{:?}",
+            snap.last_error
+        );
+        assert!(
+            !session.is_network_reconnect_active() && !session.is_service_takeover_reconnecting(),
+            "收到 SessionTakenOver 后必须彻底抑制网络与服务自动重连"
+        );
+        let errors = listener.errors.lock().unwrap();
+        assert!(
+            errors.iter().any(|e| e.contains("Office-PC")),
+            "listener 必须收到被接管错误通知：{errors:?}"
         );
     });
 }
