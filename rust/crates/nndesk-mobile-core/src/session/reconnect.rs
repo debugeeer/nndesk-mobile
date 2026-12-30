@@ -121,6 +121,34 @@ impl MobileRemoteSession {
         self.fail_session_from_remote(normalized).await;
     }
 
+    /// 处理远端下发的 `ControlMessage::SessionTakenOver`：
+    /// 彻底抑制服务接管与网络自动重连（防止双端互相抢占死循环），保留可读被接管文案收敛至 `Failed` 终态。
+    pub(crate) async fn on_remote_session_taken_over(
+        self: &Arc<Self>,
+        taken_over_gen: SessionGeneration,
+        by_client_name: String,
+        reason: String,
+    ) {
+        if self.closed_by_user.load(Ordering::Acquire) || self.session_closed_cancel.is_cancelled()
+        {
+            return;
+        }
+        let snap = self.orchestrator.snapshot();
+        if snap.generation != taken_over_gen || snap.phase.is_terminal() {
+            return;
+        }
+        self.clear_service_takeover_deadline();
+        let trimmed = reason.trim();
+        let normalized = if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else if !by_client_name.trim().is_empty() {
+            format!("会话已被您的另一台设备（{}）接管", by_client_name.trim())
+        } else {
+            "会话已被您的另一台同账号设备接管".to_owned()
+        };
+        self.fail_session_from_remote(normalized).await;
+    }
+
     /// 将远端主动关闭或服务接管自动重连耗尽收敛为可诊断的 `Failed` 终态，保留错误文案并回收媒体与传输句柄。
     ///
     /// 设计原因与约束：先完成底层传输与连接池回收，再原子发布 `remote_failure`、回调 `on_session_error`

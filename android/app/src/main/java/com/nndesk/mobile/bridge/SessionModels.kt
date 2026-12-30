@@ -209,6 +209,16 @@ data class HostCapabilityUi(
 )
 
 /**
+ * 被控端返回的结构化同账号会话占用冲突详情，用于决定是否展示「确认接管」操作。
+ */
+@Immutable
+data class SessionTakeoverConflictUi(
+    val holderName: String,
+    val takeoverAllowed: Boolean,
+    val reason: String,
+)
+
+/**
  * 远程桌面会话完整响应式视图状态。
  */
 @Immutable
@@ -247,6 +257,8 @@ data class RemoteSessionUiState(
     val capabilities: HostCapabilityUi = HostCapabilityUi(),
     val bannerMessage: String? = null,
     val errorMessage: String? = null,
+    /** 最近一次握手因会话槽位占用被拒绝时收到的结构化冲突详情（非 `FAILED` 态自动清空）。 */
+    val takeoverConflict: SessionTakeoverConflictUi? = null,
     /** 当前连接代次内已展示的协商调整原因；置于不可变状态中以防 CAS 重试提前标已读。 */
     val seenAdjustmentReasons: Set<String> = emptySet(),
     /** 已收到但暂未展示的协商调整原因（非 `STREAMING` 或横幅被高优先级提示占用时暂存）。 */

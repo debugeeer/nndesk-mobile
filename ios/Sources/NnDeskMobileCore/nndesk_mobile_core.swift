@@ -5560,6 +5560,10 @@ public struct MobileConnectRequest: Equatable, Hashable {
      * 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
      */
     public var allowUnattendedFallback: Bool
+    /**
+     * 经用户在冲突弹窗显式确认后设为 `true`，向被控端发送 `SessionTakeoverRequest` 接管同账号活跃会话。
+     */
+    public var forceTakeover: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -5599,7 +5603,10 @@ public struct MobileConnectRequest: Equatable, Hashable {
          */maxScreenFps: Int32, 
         /**
          * 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
-         */allowUnattendedFallback: Bool = false) {
+         */allowUnattendedFallback: Bool = false, 
+        /**
+         * 经用户在冲突弹窗显式确认后设为 `true`，向被控端发送 `SessionTakeoverRequest` 接管同账号活跃会话。
+         */forceTakeover: Bool = false) {
         self.ticketOrEndpoint = ticketOrEndpoint
         self.deviceId = deviceId
         self.directAddrs = directAddrs
@@ -5612,6 +5619,7 @@ public struct MobileConnectRequest: Equatable, Hashable {
         self.audioEnabled = audioEnabled
         self.maxScreenFps = maxScreenFps
         self.allowUnattendedFallback = allowUnattendedFallback
+        self.forceTakeover = forceTakeover
     }
 
     
@@ -5641,7 +5649,8 @@ public struct FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer {
                 targetFps: FfiConverterInt32.read(from: &buf), 
                 audioEnabled: FfiConverterBool.read(from: &buf), 
                 maxScreenFps: FfiConverterInt32.read(from: &buf), 
-                allowUnattendedFallback: FfiConverterBool.read(from: &buf)
+                allowUnattendedFallback: FfiConverterBool.read(from: &buf), 
+                forceTakeover: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -5658,6 +5667,7 @@ public struct FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer {
         FfiConverterBool.write(value.audioEnabled, into: &buf)
         FfiConverterInt32.write(value.maxScreenFps, into: &buf)
         FfiConverterBool.write(value.allowUnattendedFallback, into: &buf)
+        FfiConverterBool.write(value.forceTakeover, into: &buf)
     }
 }
 
@@ -9076,6 +9086,8 @@ enum MobileError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     )
     case Conflict(reason: String
     )
+    case SessionTakeoverConflict(holderName: String, takeoverAllowed: Bool, reason: String
+    )
     case Network(reason: String
     )
     case Protocol(reason: String
@@ -9142,28 +9154,33 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
         case 7: return .Conflict(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 8: return .Network(
+        case 8: return .SessionTakeoverConflict(
+            holderName: try FfiConverterString.read(from: &buf), 
+            takeoverAllowed: try FfiConverterBool.read(from: &buf), 
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 9: return .Protocol(
+        case 9: return .Network(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 10: return .Storage(
+        case 10: return .Protocol(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 11: return .Media(
+        case 11: return .Storage(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 12: return .Timeout(
+        case 12: return .Media(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 13: return .Cancelled(
+        case 13: return .Timeout(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 14: return .Unsupported(
+        case 14: return .Cancelled(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 15: return .Internal(
+        case 15: return .Unsupported(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 16: return .Internal(
             reason: try FfiConverterString.read(from: &buf)
             )
 
@@ -9213,43 +9230,50 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Network(reason):
+        case let .SessionTakeoverConflict(holderName,takeoverAllowed,reason):
             writeInt(&buf, Int32(8))
+            FfiConverterString.write(holderName, into: &buf)
+            FfiConverterBool.write(takeoverAllowed, into: &buf)
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Protocol(reason):
+        case let .Network(reason):
             writeInt(&buf, Int32(9))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Storage(reason):
+        case let .Protocol(reason):
             writeInt(&buf, Int32(10))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Media(reason):
+        case let .Storage(reason):
             writeInt(&buf, Int32(11))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Timeout(reason):
+        case let .Media(reason):
             writeInt(&buf, Int32(12))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Cancelled(reason):
+        case let .Timeout(reason):
             writeInt(&buf, Int32(13))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Unsupported(reason):
+        case let .Cancelled(reason):
             writeInt(&buf, Int32(14))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Internal(reason):
+        case let .Unsupported(reason):
             writeInt(&buf, Int32(15))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .Internal(reason):
+            writeInt(&buf, Int32(16))
             FfiConverterString.write(reason, into: &buf)
             
         }

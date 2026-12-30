@@ -403,6 +403,15 @@ async fn run_control_pump(
                 session.on_remote_session_closing(generation, reason).await;
                 break;
             }
+            Ok(Some(ControlMessage::SessionTakenOver {
+                by_client_name,
+                reason,
+            })) => {
+                session
+                    .on_remote_session_taken_over(generation, by_client_name, reason)
+                    .await;
+                break;
+            }
             Ok(Some(msg)) => {
                 handle_inbound_control(&session, &transport, generation, msg, &cursor_state).await;
             }

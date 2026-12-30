@@ -9366,6 +9366,11 @@ data class MobileConnectRequest (
      * 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
      */
     var `allowUnattendedFallback`: kotlin.Boolean = false 
+    , 
+    /**
+     * 经用户在冲突弹窗显式确认后设为 `true`，向被控端发送 `SessionTakeoverRequest` 接管同账号活跃会话。
+     */
+    var `forceTakeover`: kotlin.Boolean = false 
     
 ){
     
@@ -9394,6 +9399,7 @@ public object FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer<Mobil
             FfiConverterBoolean.read(buf),
             FfiConverterInt.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -9409,7 +9415,8 @@ public object FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer<Mobil
             FfiConverterInt.allocationSize(value.`targetFps`) +
             FfiConverterBoolean.allocationSize(value.`audioEnabled`) +
             FfiConverterInt.allocationSize(value.`maxScreenFps`) +
-            FfiConverterBoolean.allocationSize(value.`allowUnattendedFallback`)
+            FfiConverterBoolean.allocationSize(value.`allowUnattendedFallback`) +
+            FfiConverterBoolean.allocationSize(value.`forceTakeover`)
     )
 
     override fun write(value: MobileConnectRequest, buf: ByteBuffer) {
@@ -9425,6 +9432,7 @@ public object FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer<Mobil
             FfiConverterBoolean.write(value.`audioEnabled`, buf)
             FfiConverterInt.write(value.`maxScreenFps`, buf)
             FfiConverterBoolean.write(value.`allowUnattendedFallback`, buf)
+            FfiConverterBoolean.write(value.`forceTakeover`, buf)
     }
 }
 
@@ -12186,6 +12194,18 @@ sealed class MobileException: kotlin.Exception() {
             get() = "reason=${ `reason` }"
     }
     
+    class SessionTakeoverConflict(
+        
+        val `holderName`: kotlin.String, 
+        
+        val `takeoverAllowed`: kotlin.Boolean, 
+        
+        val `reason`: kotlin.String
+        ) : MobileException() {
+        override val message
+            get() = "holderName=${ `holderName` }, takeoverAllowed=${ `takeoverAllowed` }, reason=${ `reason` }"
+    }
+    
     class Network(
         
         val `reason`: kotlin.String
@@ -12290,28 +12310,33 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
             7 -> MobileException.Conflict(
                 FfiConverterString.read(buf),
                 )
-            8 -> MobileException.Network(
+            8 -> MobileException.SessionTakeoverConflict(
+                FfiConverterString.read(buf),
+                FfiConverterBoolean.read(buf),
                 FfiConverterString.read(buf),
                 )
-            9 -> MobileException.Protocol(
+            9 -> MobileException.Network(
                 FfiConverterString.read(buf),
                 )
-            10 -> MobileException.Storage(
+            10 -> MobileException.Protocol(
                 FfiConverterString.read(buf),
                 )
-            11 -> MobileException.Media(
+            11 -> MobileException.Storage(
                 FfiConverterString.read(buf),
                 )
-            12 -> MobileException.Timeout(
+            12 -> MobileException.Media(
                 FfiConverterString.read(buf),
                 )
-            13 -> MobileException.Cancelled(
+            13 -> MobileException.Timeout(
                 FfiConverterString.read(buf),
                 )
-            14 -> MobileException.Unsupported(
+            14 -> MobileException.Cancelled(
                 FfiConverterString.read(buf),
                 )
-            15 -> MobileException.Internal(
+            15 -> MobileException.Unsupported(
+                FfiConverterString.read(buf),
+                )
+            16 -> MobileException.Internal(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -12353,6 +12378,13 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
             is MobileException.Conflict -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is MobileException.SessionTakeoverConflict -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`holderName`)
+                + FfiConverterBoolean.allocationSize(value.`takeoverAllowed`)
                 + FfiConverterString.allocationSize(value.`reason`)
             )
             is MobileException.Network -> (
@@ -12435,43 +12467,50 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Network -> {
+            is MobileException.SessionTakeoverConflict -> {
                 buf.putInt(8)
+                FfiConverterString.write(value.`holderName`, buf)
+                FfiConverterBoolean.write(value.`takeoverAllowed`, buf)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Protocol -> {
+            is MobileException.Network -> {
                 buf.putInt(9)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Storage -> {
+            is MobileException.Protocol -> {
                 buf.putInt(10)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Media -> {
+            is MobileException.Storage -> {
                 buf.putInt(11)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Timeout -> {
+            is MobileException.Media -> {
                 buf.putInt(12)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Cancelled -> {
+            is MobileException.Timeout -> {
                 buf.putInt(13)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Unsupported -> {
+            is MobileException.Cancelled -> {
                 buf.putInt(14)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Internal -> {
+            is MobileException.Unsupported -> {
                 buf.putInt(15)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is MobileException.Internal -> {
+                buf.putInt(16)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }

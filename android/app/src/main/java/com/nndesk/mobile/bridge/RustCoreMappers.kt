@@ -56,6 +56,7 @@ internal object RustCoreMappers {
             is MobileException.PermissionDenied -> err.reason
             is MobileException.NotFound -> err.reason
             is MobileException.Conflict -> err.reason
+            is MobileException.SessionTakeoverConflict -> err.reason
             is MobileException.Network -> err.reason
             is MobileException.Protocol -> err.reason
             is MobileException.Storage -> err.reason
@@ -378,6 +379,7 @@ internal object RustCoreMappers {
                         ?: prev.errorMessage?.takeIf { prev.phase == SessionLifecyclePhase.FAILED }
                 else -> null
             },
+            takeoverConflict = null,
         )
     }
 

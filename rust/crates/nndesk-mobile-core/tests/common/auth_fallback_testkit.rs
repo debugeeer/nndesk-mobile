@@ -273,6 +273,7 @@ pub fn connect_request(ticket: String, credential: &str) -> MobileConnectRequest
         audio_enabled: false,
         max_screen_fps: 60,
         allow_unattended_fallback: true,
+        force_takeover: false,
     }
 }
 

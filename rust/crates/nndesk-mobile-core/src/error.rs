@@ -32,6 +32,13 @@ pub enum MobileError {
     #[error("状态冲突：{reason}")]
     Conflict { reason: String },
 
+    #[error("{reason}")]
+    SessionTakeoverConflict {
+        holder_name: String,
+        takeover_allowed: bool,
+        reason: String,
+    },
+
     #[error("网络或传输异常：{reason}")]
     Network { reason: String },
 

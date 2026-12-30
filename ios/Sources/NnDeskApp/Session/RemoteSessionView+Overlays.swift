@@ -220,22 +220,37 @@ extension RemoteSessionView {
 
                 VStack(spacing: 12) {
                     if isFailureCard {
+                        let activeConflict = (phase == .failed) ? store.takeoverConflict : nil
+                        let allowTakeover = activeConflict?.takeoverAllowed == true
                         let failure = store.snapshot.failurePresentation
-                        Image(systemName: failure.symbolName)
-                            .font(.system(size: 26, weight: .semibold))
-                            .foregroundStyle(failure.isLockScreenOrAccessDenied ? colors.warning : colors.danger)
+                        let iconName: String = if activeConflict != nil {
+                            allowTakeover ? "person.2.fill" : "exclamationmark.triangle.fill"
+                        } else {
+                            failure.symbolName
+                        }
+                        let iconColor = if activeConflict != nil {
+                            allowTakeover ? colors.warning : colors.danger
+                        } else {
+                            failure.isLockScreenOrAccessDenied ? colors.warning : colors.danger
+                        }
+                        let cardTitle = activeConflict != nil ? "会话已被其他设备占用" : failure.title
+                        let cardMessage = activeConflict.map(formatTakeoverConflictMessage) ?? failure.message
 
-                        Text(failure.title)
+                        Image(systemName: iconName)
+                            .font(.system(size: 26, weight: .semibold))
+                            .foregroundStyle(iconColor)
+
+                        Text(cardTitle)
                             .font(.system(size: CGFloat(metrics.fontHeading), weight: .semibold))
                             .foregroundStyle(colors.foreground)
                             .multilineTextAlignment(.center)
 
-                        Text(failure.message)
+                        Text(cardMessage)
                             .font(.system(size: CGFloat(metrics.fontSm)))
                             .foregroundStyle(colors.muted)
                             .multilineTextAlignment(.center)
 
-                        if let rawDetail = failure.detail {
+                        if activeConflict == nil, let rawDetail = failure.detail {
                             Text(rawDetail)
                                 .font(.system(size: CGFloat(metrics.monoXs), design: .monospaced))
                                 .foregroundStyle(colors.muted)
@@ -251,8 +266,14 @@ extension RemoteSessionView {
 
                         HStack(spacing: 10) {
                             OutlineActionButton(title: "返回", action: onExitSession)
-                            PrimaryActionButton(title: "重新连接") {
-                                Task { await store.reconnect() }
+                            if allowTakeover {
+                                PrimaryActionButton(title: "确认接管") {
+                                    Task { await store.reconnectWithTakeover() }
+                                }
+                            } else {
+                                PrimaryActionButton(title: "重新连接") {
+                                    Task { await store.reconnect() }
+                                }
                             }
                         }
                     } else {
@@ -278,6 +299,26 @@ extension RemoteSessionView {
                 .overlay(cardShape.strokeBorder(colors.popupBorder, lineWidth: 1))
             }
         }
+    }
+
+    private func formatTakeoverConflictMessage(_ conflict: SessionTakeoverConflictInfo) -> String {
+        let holder = conflict.holderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if conflict.takeoverAllowed {
+            let headline = holder.isEmpty
+                ? "当前有另一台同账号设备正在控制此电脑，是否接管当前远控会话？"
+                : "设备「\(holder)」正在控制此电脑，是否接管当前远控会话？"
+            return "\(headline)\n接管后将优雅断开原设备的控制，并自动释放其占用的独占虚拟屏。"
+        }
+        let cleanReason = conflict.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasReadableReason = !cleanReason.isEmpty && !cleanReason.contains("SessionConflict")
+        if !holder.isEmpty {
+            let base = "设备「\(holder)」正在占用此电脑的交互桌面，当前策略不允许接管。"
+            return hasReadableReason ? "\(base)\n\(cleanReason)" : base
+        }
+        if hasReadableReason {
+            return cleanReason
+        }
+        return "当前会话已被占用，策略不允许接管。"
     }
 }
 #endif

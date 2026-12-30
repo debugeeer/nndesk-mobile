@@ -22,8 +22,8 @@ use nndesk_domain::{
 };
 use nndesk_protocol::{
     ControlMessage, FEAT_APPS_CATALOG_V2, FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE,
-    FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_TRAVERSAL_V2, FEAT_TRAVERSAL_V3,
-    FEAT_VIDEO_DELIVERY_FEEDBACK, PeerCapabilitiesExtInfo, xorshift64_payload,
+    FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE, FEAT_SAME_ACCOUNT_TAKEOVER, FEAT_TRAVERSAL_V2,
+    FEAT_TRAVERSAL_V3, FEAT_VIDEO_DELIVERY_FEEDBACK, PeerCapabilitiesExtInfo, xorshift64_payload,
 };
 
 pub use crate::runtime::diagnostics_local::build_mobile_local_link_diagnosis;
@@ -58,14 +58,15 @@ pub fn mobile_viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
     }
 }
 
-/// 返回移动端活跃远控视频会话对外宣告的完整扩展能力集合（含 OOB V1/V2/V3 与视频交付速率反馈）。
+/// 返回移动端活跃远控视频会话对外宣告的完整扩展能力集合（含 OOB V1/V2/V3、视频交付速率反馈与同账号接管支持）。
 pub fn mobile_session_capabilities_ext() -> PeerCapabilitiesExtInfo {
     PeerCapabilitiesExtInfo {
         feature_bits: mobile_viewer_capabilities_ext().feature_bits
             | FEAT_OOB_P2P_UPGRADE
             | FEAT_TRAVERSAL_V2
             | FEAT_TRAVERSAL_V3
-            | FEAT_VIDEO_DELIVERY_FEEDBACK,
+            | FEAT_VIDEO_DELIVERY_FEEDBACK
+            | FEAT_SAME_ACCOUNT_TAKEOVER,
         hw_encode: false,
         capture_backend: String::new(),
     }

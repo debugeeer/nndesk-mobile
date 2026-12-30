@@ -208,15 +208,29 @@ impl MobileRemoteSession {
         )?);
 
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(15));
-        let (snap, viewer_req) = connect_with_auth_strategy(
+        let (snap, viewer_req) = match connect_with_auth_strategy(
             runtime.transport_hub.as_ref(),
             orchestrator.as_ref(),
             viewer_req,
             &req.credential,
             req.allow_unattended_fallback,
+            req.force_takeover,
             deadline,
         )
-        .await?;
+        .await
+        {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(conflict) = orchestrator.last_takeover_conflict() {
+                    return Err(MobileError::SessionTakeoverConflict {
+                        holder_name: conflict.holder_name,
+                        takeover_allowed: conflict.takeover_allowed,
+                        reason: conflict.reason,
+                    });
+                }
+                return Err(err.into());
+            }
+        };
         // 远控视频会话建立后立即驱逐同 endpoint 的旧轻量连接，防止后续退出桌面时复用陈旧路径
         runtime.lightweight_pool.evict(&target.endpoint_id).await;
         let media_engine = Arc::new(SessionMediaEngine::new());
