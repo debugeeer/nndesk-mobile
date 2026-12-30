@@ -359,6 +359,51 @@ class RustCoreMappersTest {
         assertNull(recovered.errorMessage)
     }
 
+    /** 验证同一 FAILED 态迟到快照保留 takeoverConflict，切至非 FAILED 阶段自动清零。 */
+    @Test
+    fun `preserves takeoverConflict across late failed snapshots and clears on non failed phases`() {
+        val conflict = SessionTakeoverConflictUi(
+            holderName = "Office-PC",
+            takeoverAllowed = true,
+            reason = "当前会话正由 Office-PC 占用，确认后可接管",
+        )
+        val failedWithConflict = RemoteSessionUiState(
+            phase = SessionLifecyclePhase.FAILED,
+            errorMessage = conflict.reason,
+            takeoverConflict = conflict,
+        )
+
+        val lateFailed = sampleSnapshot(
+            phase = MobileSessionPhase.FAILED,
+            lastError = null,
+        ).mergeIntoUiState(failedWithConflict)
+        assertEquals(SessionLifecyclePhase.FAILED, lateFailed.phase)
+        assertEquals(conflict, lateFailed.takeoverConflict)
+        assertEquals(conflict.reason, lateFailed.errorMessage)
+
+        val connecting = sampleSnapshot(phase = MobileSessionPhase.CONNECTING)
+            .mergeIntoUiState(lateFailed)
+        assertEquals(SessionLifecyclePhase.CONNECTING_TRANSPORT, connecting.phase)
+        assertNull(connecting.takeoverConflict)
+
+        val streaming = sampleSnapshot(phase = MobileSessionPhase.STREAMING)
+            .mergeIntoUiState(lateFailed)
+        assertEquals(SessionLifecyclePhase.STREAMING, streaming.phase)
+        assertNull(streaming.takeoverConflict)
+
+        val closed = sampleSnapshot(phase = MobileSessionPhase.CLOSED)
+            .mergeIntoUiState(lateFailed)
+        assertEquals(SessionLifecyclePhase.CLOSED, closed.phase)
+        assertNull(closed.takeoverConflict)
+
+        val failedFromConnecting = sampleSnapshot(
+            phase = MobileSessionPhase.FAILED,
+            lastError = "连接超时",
+        ).mergeIntoUiState(connecting.copy(takeoverConflict = conflict))
+        assertEquals(SessionLifecyclePhase.FAILED, failedFromConnecting.phase)
+        assertNull(failedFromConnecting.takeoverConflict)
+    }
+
     /** 构造最小有效会话快照，供横幅与错误状态映射纯函数测试复用。 */
     private fun sampleSnapshot(
         phase: MobileSessionPhase = MobileSessionPhase.STREAMING,

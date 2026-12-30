@@ -36,6 +36,41 @@ final class DeviceAuthorizationTests: XCTestCase {
         XCTAssertFalse(DeviceAppsState(errorMessage: "验证码已过期").needsAutomaticRefresh(reconnected: false))
     }
 
+    /// 同账号接管冲突及真实策略拒绝文案不属于凭据认证失败，不得撤销已保存凭据与获胜模式。
+    func testTakeoverConflictPolicyReasonsAreNotAuthErrorsAndPreserveCredentials() {
+        var cache = DeviceAuthorization()
+        let peer = device("desk", "abc")
+        cache.remember("123456", for: peer, authKind: .unattendedPassword)
+
+        let conflicts: [MobileError] = [
+            .SessionTakeoverConflict(
+                holderName: "Office-PC",
+                takeoverAllowed: true,
+                reason: "SessionConflict { active_kind: Desktop }"
+            ),
+            .SessionTakeoverConflict(
+                holderName: "Office-PC",
+                takeoverAllowed: false,
+                reason: "被控端未开启同账号接管或当前设备非同账号受信任设备，禁止接管"
+            ),
+            .SessionTakeoverConflict(
+                holderName: "Guest-PC",
+                takeoverAllowed: false,
+                reason: "当前占用交互桌面的会话不属于同账号受信任设备，禁止抢占"
+            ),
+        ]
+
+        for error in conflicts {
+            XCTAssertFalse(
+                DeviceAuthorization.isAuthenticationFailure(error),
+                "SessionTakeoverConflict must not be classified as an authentication failure"
+            )
+            cache.reject(error, submitted: "123456", for: peer)
+            XCTAssertEqual(cache.credential(for: peer, activeSession: false), "123456")
+            XCTAssertEqual(cache.authKind(for: peer), .unattendedPassword)
+        }
+    }
+
     /// 别名、替换端点及另一设备不应继承凭据，同一端点的大小写差异除外。
     func testCredentialScopeAndRevocation() {
         var cache = DeviceAuthorization()

@@ -278,11 +278,13 @@ internal object RustCoreMappers {
     /**
      * 将内核会话快照合并进响应式 UI 状态。
      *
-     * 设计原因：
+     * 设计原因与约束：
      * - 通过不可变状态维护当前连接代次的协商调整原因已读集合与暂存队列，避免 `MutableStateFlow.update`
      *   CAS 重试下可变集合提前标已读却未真正展示；
      * - 允许异步操作失败路径显式传入 `priorityBanner`，确保高优先级错误占用横幅时不会吞掉同帧新到的调整原因；
-     * - `errorMessage` 仅在 `FAILED` 终态保留，非失败阶段一律归空，防止旧错误在恢复后残留。
+     * - `errorMessage` 仅在 `FAILED` 终态保留，非失败阶段一律归空，防止旧错误在恢复后残留；
+     * - `takeoverConflict` 仅在同一连接代次已处于 `FAILED` 且新快照仍为 `FAILED` 时保留，防止排队的迟到 `FAILED`
+     *   快照擦除刚刚展示的接管冲突详情；切至其他任意阶段一律清零（`startConnection`/`disconnect` 已显式清零）。
      */
     fun MobileSessionSnapshot.mergeIntoUiState(
         prev: RemoteSessionUiState,
@@ -379,7 +381,14 @@ internal object RustCoreMappers {
                         ?: prev.errorMessage?.takeIf { prev.phase == SessionLifecyclePhase.FAILED }
                 else -> null
             },
-            takeoverConflict = null,
+            takeoverConflict = if (
+                mappedPhase == SessionLifecyclePhase.FAILED &&
+                prev.phase == SessionLifecyclePhase.FAILED
+            ) {
+                prev.takeoverConflict
+            } else {
+                null
+            },
         )
     }
 

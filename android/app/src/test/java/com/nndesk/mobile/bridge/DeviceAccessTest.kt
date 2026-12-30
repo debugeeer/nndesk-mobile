@@ -112,4 +112,41 @@ class DeviceAccessTest {
         cache.retain(listOf(other.copy(endpointId = "replaced")))
         assertTrue(cache.credentials.value.isEmpty())
     }
+
+    /** 同账号接管冲突及真实策略拒绝文案不属于凭据认证失败，不得清除已缓存凭据与模式。 */
+    @Test fun takeoverConflictPolicyReasonsDoNotEvictCachedCredentials() {
+        val cache = DeviceCredentialCache()
+        cache.remember(device, "123456", MobileAuthKind.UNATTENDED_PASSWORD)
+
+        val policyErrors = listOf(
+            MobileException.SessionTakeoverConflict(
+                holderName = "Office-PC",
+                takeoverAllowed = true,
+                reason = "SessionConflict { active_kind: Desktop }",
+            ),
+            MobileException.SessionTakeoverConflict(
+                holderName = "Office-PC",
+                takeoverAllowed = false,
+                reason = "被控端未开启同账号接管或当前设备非同账号受信任设备，禁止接管",
+            ),
+            MobileException.SessionTakeoverConflict(
+                holderName = "Guest-PC",
+                takeoverAllowed = false,
+                reason = "当前占用交互桌面的会话不属于同账号受信任设备，禁止抢占",
+            ),
+        )
+
+        for (err in policyErrors) {
+            assertFalse(
+                "SessionTakeoverConflict 不应误判为认证错误: ${err.reason}",
+                isDeviceAuthenticationError(err),
+            )
+            cache.rejected(device.deviceId, device.endpointId, "123456", err)
+            assertEquals("123456", cache.credentials.value[device.deviceId to "node"])
+            assertEquals(
+                MobileAuthKind.UNATTENDED_PASSWORD,
+                cache.authKind(device.deviceId, device.endpointId),
+            )
+        }
+    }
 }

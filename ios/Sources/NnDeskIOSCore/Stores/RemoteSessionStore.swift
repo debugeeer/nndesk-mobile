@@ -409,7 +409,11 @@ public final class RemoteSessionStore {
         )
     }
 
-    /// 同步内核确认的鉴权方法，确保全新重连不会重新推断或再次尝试已失败的 PIN。
+    /// 合并内核推送的会话快照并同步已确认的鉴权方法，确保全新重连不会重新推断或再次尝试已失败的 PIN。
+    ///
+    /// 设计原因与约束：仅当当前已处于 `.failed` 且新快照仍为 `.failed` 时保留 `takeoverConflict`，
+    /// 防止同一连接代次排队的迟到 `.failed` 快照误清刚刚展示的接管冲突详情；切至其他任意阶段一律置为 `nil`
+    /// （`connect` 与 `disconnect` 已显式清零）。
     func applyIncomingSnapshot(_ next: SessionSnapshot) {
         let previousPhase = snapshot.phase
         let sizeChanged = next.videoWidth != snapshot.videoWidth || next.videoHeight != snapshot.videoHeight
@@ -422,7 +426,9 @@ public final class RemoteSessionStore {
             request.allowUnattendedFallback = false
             lastConnectRequest = request
         }
-        takeoverConflict = nil
+        if !(sanitized.phase == .failed && snapshot.phase == .failed) {
+            takeoverConflict = nil
+        }
         snapshot = sanitized
         if sanitized.phase == .closed || sanitized.phase == .failed {
             releaseAllModifiersAndLocks()
